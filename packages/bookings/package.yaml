@@ -4,6 +4,9 @@ label: Bookings
 description: "Appointment scheduling: services, staff and resources, availability, a public booking page, reminders, reschedules and paid bookings"
 depends: [core, selling, accounting]
 
+# Bookings' own tables: none holds money.
+plain_tables: [bookings_token, bookings_notice, bookings_outside_busy]
+
 modules:
   - name: bookings
     label: Bookings
