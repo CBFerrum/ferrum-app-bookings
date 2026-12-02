@@ -3,6 +3,10 @@ version: 0.1.0
 label: Bookings
 description: "Appointment scheduling: services, staff and resources, availability, a public booking page, reminders, reschedules and paid bookings"
 depends: [core, selling, accounting]
+# A staff booking's guest becomes ERP's customer for that person, found or made by ERP (never by a typed address on the
+# public page: those get a customer of their own).
+uses:
+  - {capability: selling.company.customer_for, version: "^0.2"}
 
 modules:
   - name: bookings
