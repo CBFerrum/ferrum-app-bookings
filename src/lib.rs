@@ -149,8 +149,13 @@ mod tests {
     fn packages_are_valid() {
         let mut all = ferrum_domain::packages().expect("platform packages");
         all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-        // Booking Deposits are on Commerce's payment requests (its Finance connector is left out here).
-        all.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+        // Booking Deposits are on Commerce's payment requests (its Finance and Telecom connectors are left out here).
+        all.extend(
+            ferrum_app_commerce::packages()
+                .expect("Commerce's packages")
+                .into_iter()
+                .filter(|p| !["commerce_subscriptions", "commerce_telecom"].contains(&p.name())),
+        );
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "commerce".into(), payments::PACKAGE.into()], &[], 1)

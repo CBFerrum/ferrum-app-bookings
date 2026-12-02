@@ -1269,7 +1269,12 @@ async fn deposits() {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     // Commerce's own packages (its Store Subscriptions connector needs Finance, which this test leaves out).
-    packages.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+    packages.extend(
+        ferrum_app_commerce::packages()
+            .expect("Commerce's packages")
+            .into_iter()
+            .filter(|p| !["commerce_subscriptions", "commerce_telecom"].contains(&p.name())),
+    );
     packages.extend(ferrum_app_bookings::packages().expect("app packages"));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
@@ -1592,7 +1597,12 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     if commerce {
-        packages.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+        packages.extend(
+            ferrum_app_commerce::packages()
+                .expect("Commerce's packages")
+                .into_iter()
+                .filter(|p| p.name() != "commerce_subscriptions" && (extra.contains(&"telecom") || p.name() != "commerce_telecom")),
+        );
     }
     packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| commerce || p.name() != "bookings_payments"));
     // "comms_app" is the real Mail, Chat and Calendar app (for the meetings it makes); otherwise the stand-in.
@@ -1635,7 +1645,13 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     hooks.app("bookings", &bookings_packages, ferrum_app_bookings::register);
     hooks.own("bookings", &bookings_packages);
     set_report_sources();
-    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), mailer).await.expect("boot");
+    // Telecom's channel is called back at the server's own address: one on this machine, which a development server may call.
+    let settings = if telecom {
+        KernelSettings { public_url: Some("http://127.0.0.1:9".into()), webhooks_allow_private: true, ..Default::default() }
+    } else {
+        KernelSettings::default()
+    };
+    let k = Kernel::boot(db, catalog, hooks, settings, mailer).await.expect("boot");
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let mut installed = vec!["bookings".to_string()];
     installed.extend(extra.iter().map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()));
