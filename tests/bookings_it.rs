@@ -3457,7 +3457,8 @@ async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
     )
     .await;
     let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
-    let staff = t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@texts.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@texts.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
     let svc = uid(&t.insert(&a, "BookingService", json!({"service_name": "Visit", "duration_minutes": 60, "staff": [{"staff": sid(&staff)}]})).await);
     let book = |hhmm: &'static str, extra: Value| {
         let t = &t;
@@ -3482,12 +3483,14 @@ async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
     let body: String = {
         let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
         // What goes out, held on the send until the channel has it; to the number in international form.
-        let b = sqlx::query_scalar("select (pending->'message'->>'text') || ' to ' || recipient from message_send where tenant_id = $1 and channel = 'text' and record_id = $2")
-            .bind(t.tenant)
-            .bind(with_number)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+        let b = sqlx::query_scalar(
+            "select (pending->'message'->>'text') || ' to ' || recipient from message_send where tenant_id = $1 and channel = 'text' and record_id = $2",
+        )
+        .bind(t.tenant)
+        .bind(with_number)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         b
     };
@@ -3511,11 +3514,11 @@ async fn the_booking_page_for_customers() {
     let a = at_screen(&t.k, &t.admin).await;
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
-    let settings = uid(
-        &t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await,
-    );
+    let settings =
+        uid(&t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await);
     let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
-    let staff = t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@guests.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@guests.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
     let service = |name: &'static str, window: i64| {
         let (t, a, staff) = (&t, &a, &staff);
         async move {
@@ -3533,7 +3536,8 @@ async fn the_booking_page_for_customers() {
     let book = |svc: Uuid, hhmm: &'static str, email: &'static str| {
         let t = &t;
         async move {
-            let v = t.book(json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "A guest", "email": email})).await.expect("booked");
+            let v =
+                t.book(json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "A guest", "email": email})).await.expect("booked");
             uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
         }
     };
@@ -3578,7 +3582,13 @@ async fn the_booking_page_for_customers() {
 
     // ───────────── allow_embedding_writes_bookings_book ─────────────
     let out = t
-        .act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": " https://www.partner.example/ \nhttps://Shop.Example:8443\n\nhttps://www.partner.example"}))
+        .act(
+            &a,
+            "BookingSettings",
+            settings,
+            "allow_embedding",
+            json!({"origins": " https://www.partner.example/ \nhttps://Shop.Example:8443\n\nhttps://www.partner.example"}),
+        )
         .await;
     assert_eq!(out, json!({"page": "bookings/book", "origins": ["https://www.partner.example", "https://shop.example:8443"]}));
     assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://www.partner.example", "https://shop.example:8443"]);
@@ -3589,7 +3599,10 @@ async fn the_booking_page_for_customers() {
         assert!(messages(&e).contains("origins"), "{bad}: {}", messages(&e));
     }
     let staff_user = t.user("asha@guests.test", &["Bookings User"]).await;
-    assert!(t.action(&staff_user, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(), "not theirs to allow");
+    assert!(
+        t.action(&staff_user, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(),
+        "not theirs to allow"
+    );
     assert!(t.action(&ann, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(), "nor a customer's");
     assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://only.example"]);
     t.act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": ""})).await;

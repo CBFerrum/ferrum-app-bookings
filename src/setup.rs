@@ -302,7 +302,9 @@ async fn allow_embedding(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Res
         }
         (None, true) => {}
         (None, false) => {
-            hc.kernel.insert_tx(&sys, hc.tx, "Embedding", obj(json!({"page": PAGE, "origins": origins.join("\n"), "note": "Bookings: the booking page"}))).await?;
+            hc.kernel
+                .insert_tx(&sys, hc.tx, "Embedding", obj(json!({"page": PAGE, "origins": origins.join("\n"), "note": "Bookings: the booking page"})))
+                .await?;
         }
     }
     Ok(json!({"page": PAGE, "origins": origins}))

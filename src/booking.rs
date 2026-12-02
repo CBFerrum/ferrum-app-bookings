@@ -563,7 +563,12 @@ pub(crate) async fn client_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) ->
     // workspace's), so without one named, the workspace's first.
     let company = match id(doc, "company").or(settings::load(tx, ctx.tenant).await?.company) {
         Some(c) => Some(c),
-        None => sqlx::query_scalar("select id from e_company where tenant_id = $1 order by created_at, id limit 1").bind(ctx.tenant).fetch_optional(&mut **tx).await?,
+        None => {
+            sqlx::query_scalar("select id from e_company where tenant_id = $1 order by created_at, id limit 1")
+                .bind(ctx.tenant)
+                .fetch_optional(&mut **tx)
+                .await?
+        }
     };
     if let (false, Some(company), Some(booking)) = (s(doc, "source") == Some("Public"), company, id(doc, "id")) {
         let call = Invocation::new(CUSTOMER_FOR, json!({"id": company, "params": {"name": name, "email": email, "phone": phone}}))

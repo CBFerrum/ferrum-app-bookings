@@ -133,12 +133,11 @@ async fn services(k: &Kernel, ctx: &Ctx) -> Result<Value> {
     let code = currency(&mut tx, ctx.tenant, st.company).await?;
     let places = calendar::locations(&mut tx, ctx.tenant).await?;
     // The brand the settings name (S4's Brand); without one the page wears the one its address gives.
-    let (brand, workspace): (Option<Uuid>, String) = sqlx::query_as(
-        "select (select brand from e_booking_settings where tenant_id = t.id limit 1), t.slug from tenant t where t.id = $1",
-    )
-    .bind(ctx.tenant)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (brand, workspace): (Option<Uuid>, String) =
+        sqlx::query_as("select (select brand from e_booking_settings where tenant_id = t.id limit 1), t.slug from tenant t where t.id = $1")
+            .bind(ctx.tenant)
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
     let brand = match brand {
         Some(b) => k.brand_by_id(ctx.tenant, b).await?.map(|b| b.boot(&workspace)),
