@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.5
+
+The app now says what an agent's calls are (AG-4). Changes to the settings are a person's decision, as are cancelling or ending a booking in the ways marked, moving a booking's time and similar actions marked as decisions; the records that send a notice or an outside calendar update are marked as leaving the installation; the destructive actions are marked. Nothing here moves money (deposits are the connector's). Package `bookings` 0.1.1. No code or database change.
+
 ## 0.16.4
 
 Needs the same platform as 0.16.3. No database change.
