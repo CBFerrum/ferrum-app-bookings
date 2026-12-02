@@ -8,6 +8,9 @@ depends: [core, selling, accounting]
 uses:
   - {capability: selling.company.customer_for, version: "^0.2"}
 
+# Bookings' own tables: none holds money.
+plain_tables: [bookings_token, bookings_notice, bookings_outside_busy]
+
 modules:
   - name: bookings
     label: Bookings
