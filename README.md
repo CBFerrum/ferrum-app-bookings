@@ -179,7 +179,7 @@ Ferrum Bookings is for clinics, studios, salons, consultants and any team that s
 - **One notice per change.** Every guest-visible change becomes exactly one notice, claimed in the same transaction that sends it, so nothing is sent twice. A booking made and moved before the next run is announced once, and one cancelled before then is never announced.
 - **Guest emails**: request received, deposit due (with the link to pay it), confirmed, waitlisted, moved, cancelled, released, deposit refunded, and reminders. Each carries a fresh self-service link. With the Mail app it also carries a calendar invitation (a request for confirmations and moves, a cancel for cancellations); without it the email has an Add to calendar link.
 - **Every message is a template.** All seventeen (nine to guests, eight to staff) are message templates an administrator edits, resets and translates. A guest is written to in the language they used on the booking page when the template has it, else the workspace's.
-- **Reminders** before confirmed bookings, at each offset set (for example a day and an hour). A reminder already due when the booking was made or moved is skipped. With Remind Staff Too (Booking Settings, off until switched on) the booked staff member is reminded in the app at the same times, once for an appointment and once for a whole class session, including when they made the booking themselves.
+- **Reminders** before confirmed bookings, at each offset set (for example a day and an hour). A guest who gave a phone number gets each reminder by text too, through the workspace's text channel (the Telecom app's simulator, or a provider the workspace connected; consent, opt-outs, quiet hours and limits are the platform's), once per reminder like the email. A reminder already due when the booking was made or moved is skipped. With Remind Staff Too (Booking Settings, off until switched on) the booked staff member is reminded in the app at the same times, once for an appointment and once for a whole class session, including when they made the booking themselves.
 - **Staff notices** in the app: new booking, one to confirm, moved, cancelled, a waitlist seat filled, an outside-calendar clash. A person is not told of their own changes.
 - **Without the Mail app** guests are emailed through the server's own mailer in the same words; only the attached invitation needs the Mail app. A workspace with no mailer at all hands out the Guest Self-Service Link.
 - **Video meetings.** A Video service with no link of its own gets a meeting for each booking in Ferrum Comms once confirmed, hosted by the booked staff member. The guest's join link needs no account and is in the booking, confirmation, reminders and calendar entry. Moving a booking moves its meeting. Cancelling ends it. A meeting that cannot be made never stops a booking.
@@ -303,7 +303,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Pay a deposit when booking | 🟡⁶ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Packages, memberships, gift cards | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ |
 | Email reminders and invitations | 🟡⁷ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| SMS reminders | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SMS reminders | ✅¹¹ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Editable message wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Booking written to Google or Outlook, two ways | 🟡⁸ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | A video meeting made per booking | 🟡⁹ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -316,7 +316,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Zapier and Make connectors | ❌ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | API and webhooks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Bookings reach a calendar by a signed feed, and busy times are read from an iCalendar address every 15 minutes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet.</sub>
+<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Bookings reach a calendar by a signed feed, and busy times are read from an iCalendar address every 15 minutes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet. ¹¹ Reminders only, through the workspace's text channel (the Telecom app or a connected provider); confirmations and changes go by email.</sub>
 
 ### 🏆 Where Bookings stands out
 
@@ -329,7 +329,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 ### 🚧 Where the leaders are still ahead
 
-- 📣 **Messages.** SMS and WhatsApp. Ferrum sends emails from message templates a workspace edits and translates, and in-app notices.
+- 📣 **Messages.** WhatsApp, and confirmations by text. Ferrum sends emails from message templates a workspace edits and translates, in-app notices, and reminders by text.
 - 🌐 **The website.** Embed snippets, logo and colours, and a returning-client area.
 - 📆 **Calendar sync.** Writing each booking into a Google or Outlook calendar and checking several outside calendars.
 - 👥 **Team scheduling.** Collective bookings, several people at one booking (Calendly, Cal.com).
@@ -372,7 +372,8 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 **Messages**
 - [ ] Editable wording per event and per service, with the logo, and a switch to turn a message off. Today the text is fixed in code.
-- [ ] SMS and WhatsApp reminders and confirmations, through the workspace's own gateway.
+- [x] Reminders by text, through the workspace's text channel.
+- [ ] WhatsApp reminders, and confirmations by text.
 - [ ] Several reminders per booking with their own audience, follow-ups and review requests.
 - [ ] Staff told by email or push, not only in the app.
 

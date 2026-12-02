@@ -104,7 +104,7 @@ messages:
     label: "To a guest: reminder"
     entity: Booking
     category: operational
-    channels: [email]
+    channels: [email, text]
     values: [when, until, manage_link, calendar_link]
     languages:
       en:
@@ -112,6 +112,8 @@ messages:
           subject: "Reminder: {{ doc.service_name }}, {{ values.when }}"
           body: >-
             <p>Hello {% if doc.guest_name %}{{ doc.guest_name }}{% else %}there{% endif %},</p><p>This is a reminder of your booking.</p><table style="border-collapse:collapse"><tr><td style="padding:2px 12px 2px 0;color:#57606a">What</td><td>{{ doc.service_name }}</td></tr><tr><td style="padding:2px 12px 2px 0;color:#57606a">When</td><td>{{ values.when }}</td></tr>{% if values.until %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Until</td><td>{{ values.until }}</td></tr>{% endif %}{% if doc.staff_name %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">With</td><td>{{ doc.staff_name }}</td></tr>{% endif %}{% if doc.location_type or doc.location %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Where</td><td>{% if doc.location_type %}{{ doc.location_type }}{% endif %}{% if doc.location_type and doc.location %}: {% endif %}{% if doc.location %}{{ doc.location }}{% endif %}</td></tr>{% endif %}{% if doc.seats and doc.seats > 1 %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Seats</td><td>{{ doc.seats }}</td></tr>{% endif %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Reference</td><td>{{ doc.number }}</td></tr></table><p><a href="{{ values.manage_link }}">View, reschedule or cancel</a> &middot; <a href="{{ values.calendar_link }}">Add to calendar</a></p>
+        text:
+          text: "Reminder: {{ doc.service_name }}, {{ values.when }}{% if doc.staff_name %}, with {{ doc.staff_name }}{% endif %}. Ref {{ doc.number }}. View, move or cancel: {{ values.manage_link }}"
   - key: bookings.guest_cancelled
     label: "To a guest: booking cancelled"
     entity: Booking

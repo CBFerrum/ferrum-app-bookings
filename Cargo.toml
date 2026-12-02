@@ -43,6 +43,8 @@ ferrum-app-erp = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = 
 # Booking Deposits call Commerce's operations through the platform's gate, never its code: the tests register the real
 # app to answer them.
 ferrum-app-commerce = { git = "https://github.com/CBFerrum/ferrum-app-commerce", branch = "main" }
+# A reminder by text goes through the workspace's text channel: tested with the Telecom app's simulator serving it.
+ferrum-app-telecom = { git = "https://github.com/CBFerrum/ferrum-app-telecom", branch = "main" }
 # Its tests check that its interface is a release the platform takes.
 ferrum-apps = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }

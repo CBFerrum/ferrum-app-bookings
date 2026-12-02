@@ -1602,12 +1602,22 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     } else {
         packages.push(mail_stand_in());
     }
+    // The Telecom app, whose simulator serves the workspace's text channel.
+    let telecom = extra.contains(&"telecom");
+    if telecom {
+        packages.extend(ferrum_app_telecom::packages().expect("Telecom's packages"));
+    }
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
     let erp_packages: Vec<String> = ferrum_app_erp::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
     hooks.app("erp", &[], ferrum_app_erp::register);
     hooks.own("erp", &erp_packages);
+    if telecom {
+        hooks.app("telecom", &[], ferrum_app_telecom::register);
+        let telecom_packages: Vec<String> = ferrum_app_telecom::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.own("telecom", &telecom_packages);
+    }
     if real_comms {
         hooks.app("comms", &[], |h| {
             ferrum_app_comms::register(h);
@@ -3391,4 +3401,98 @@ async fn report_readability() {
     assert!(mine["rows"].as_array().unwrap().iter().all(|r| r.get("amount").is_none()) && mine["totals"].get("amount").is_none(), "{mine}");
     let full = run(&a, "bookings_summary", None).await.unwrap();
     assert!(names(&full).contains(&"amount".to_string()) && full["rows"][0].get("amount").is_some());
+}
+
+/// `ctx`'s person at a screen, as the server makes one for the browser's session cookie: what a decision only a person
+/// makes asks for (connecting a text channel, allowing other sites).
+async fn at_screen(k: &Kernel, ctx: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Cookie });
+    k.request_ctx_as(ctx.tenant, ctx.user, None, ctx.request_id.clone(), &entry, true).await.expect("at a screen")
+}
+
+/// Every job due, taking only rows no other runner holds.
+async fn run_jobs(k: &Kernel) {
+    for _ in 0..20 {
+        let mut tx = k.db.system_tx().await.expect("tx");
+        sqlx::query("update job set run_at = now() where id in (select id from job where status = 'queued' and run_at > now() for update skip locked)")
+            .execute(&mut *tx)
+            .await
+            .expect("jobs due");
+        tx.commit().await.expect("commit");
+        if k.run_jobs_once(4).await.unwrap_or(0) == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_reminder_goes_by_text_when_the_guest_gave_a_number_end_to_end() {
+    run(a_reminder_goes_by_text_when_the_guest_gave_a_number());
+}
+
+/// S2-B1: a guest who gave a number gets their reminder by text as well as by email, through the workspace's text
+/// channel (here the Telecom app's simulator), once; a guest who gave none gets the email alone.
+async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
+    ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
+    let t = boot("texts", &["telecom"]).await;
+    let a = t.admin.clone();
+    // The simulator becomes the text channel: by Telecom's upkeep where it is open, else by the administrator.
+    ferrum_app_telecom::maintenance(&t.k, t.tenant).await.expect("Telecom's upkeep");
+    run_jobs(&t.k).await;
+    let text_on = || async { t.k.message_channels(&a).await.unwrap().iter().any(|c| c["kind"] == "text" && c["enabled"] == true) };
+    if !text_on().await {
+        let account = t.k.list(&a, "TelecomAccount", &Default::default()).await.expect("accounts").rows.first().cloned().expect("Telecom's account");
+        let screen = at_screen(&t.k, &a).await;
+        t.k.run_action(&screen, "TelecomAccount", uid(&account), "connect_channels", json!({"kinds": "text"})).await.expect("connected");
+        run_jobs(&t.k).await;
+    }
+    assert!(text_on().await, "the simulator serves the text channel");
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    t.insert(
+        &a,
+        "BookingSettings",
+        json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60, "reminders": [{"minutes_before": 60}]}),
+    )
+    .await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let staff = t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@texts.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let svc = uid(&t.insert(&a, "BookingService", json!({"service_name": "Visit", "duration_minutes": 60, "staff": [{"staff": sid(&staff)}]})).await);
+    let book = |hhmm: &'static str, extra: Value| {
+        let t = &t;
+        async move {
+            let mut body = json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "Ravi Kumar", "email": "ravi@example.test"});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                body[k] = v;
+            }
+            let v = t.book(body).await.expect("booked");
+            uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
+        }
+    };
+    let with_number = book("10:00", json!({"phone": "+91 98200 12345"})).await;
+    let without = book("12:00", json!({"email": "mira@example.test"})).await;
+    let texts = "select template || '/' || channel || '/' || state from message_send where tenant_id = $1 and channel = 'text' and record_id = $2";
+    let claims = "select channel from bookings_notice where tenant_id = $1 and booking_id = $2 and kind = 'reminder'";
+    for _ in 0..2 {
+        t.maintain(local(ist, day, "10:00") - Duration::minutes(59)).await;
+    }
+    assert_eq!(t.texts(texts, Some(with_number)).await, ["bookings.guest_reminder/text/queued"], "one text, once");
+    assert_eq!(t.texts(claims, Some(with_number)).await, ["email+text"]);
+    let body: String = {
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        // What goes out, held on the send until the channel has it; to the number in international form.
+        let b = sqlx::query_scalar("select (pending->'message'->>'text') || ' to ' || recipient from message_send where tenant_id = $1 and channel = 'text' and record_id = $2")
+            .bind(t.tenant)
+            .bind(with_number)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        b
+    };
+    assert!(body.starts_with("Reminder: Visit, ") && body.contains("View, move or cancel: ") && body.ends_with(" to +919820012345"), "{body}");
+    t.maintain(local(ist, day, "12:00") - Duration::minutes(59)).await;
+    assert!(t.texts(texts, Some(without)).await.is_empty(), "no number, no text");
+    assert_eq!(t.texts(claims, Some(without)).await, ["email"]);
 }
