@@ -2337,6 +2337,9 @@ async fn guests_become_clients() {
     let a = t.admin.clone();
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    // ERP finds a staff booking's customer through an operation its company carries (bookings-interapp).
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    t.insert(&a, "Company", json!({"company_name": "Visit Clinic", "abbr": "VC", "default_currency": inr["id"]})).await;
     t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await;
     let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
     let staff =
@@ -3451,7 +3454,7 @@ fn a_reminder_goes_by_text_when_the_guest_gave_a_number_end_to_end() {
 /// channel (here the Telecom app's simulator), once; a guest who gave none gets the email alone.
 async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
     ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
-    let t = boot("texts", &["telecom"]).await;
+    let t = boot("texts", &["telecom", "comms"]).await;
     let a = t.admin.clone();
     // The simulator becomes the text channel: by Telecom's upkeep where it is open, else by the administrator.
     ferrum_app_telecom::maintenance(&t.k, t.tenant).await.expect("Telecom's upkeep");
