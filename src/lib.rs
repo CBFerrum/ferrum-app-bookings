@@ -175,6 +175,9 @@ mod tests {
             assert!(booking.def.actions.iter().any(|a| a.name == action), "{action}");
         }
         assert!(schema.roles.iter().any(|r| r.name == "Bookings Manager") && schema.roles.iter().any(|r| r.name == "Bookings User"));
+        // Every customer of the portal holds Booking Guest (S4-B1); the settings let other sites show the page.
+        assert!(schema.roles.iter().any(|r| r.name == "Booking Guest" && r.portal && r.portal_default));
+        assert!(schema.entity("BookingSettings").is_some_and(|e| e.def.actions.iter().any(|a| a.name == "allow_embedding") && e.field("brand").is_some()));
         assert!(super::MANIFEST.contains("packages: [bookings]"));
     }
 

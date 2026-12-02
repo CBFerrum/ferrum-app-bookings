@@ -49,6 +49,15 @@ roles:
       - {entity: BookingResource, read: true}
       - {entity: BookingSettings, read: true}
       - {entity: Customer, read: true}
+  - name: Booking Guest
+    description: "Held by every customer of the portal: their own bookings (made with their proven email address) to read and to cancel within the guest window the booking page gives, and the services to read. Staff, rooms, notes, invoices and the schedule's internals are not shown."
+    portal: true
+    portal_default: true
+    permissions:
+      - {entity: Booking, read: true, via: guest_email, actions: [cancel_booking],
+         hide: [staff, staff_email, resource, customer, notes, company, item, sales_invoice, block_start, block_end, session_key, notice_version, notified_version,
+                outside_clash, outside_clash_since, outside_clash_kept, closed_clash]}
+      - {entity: BookingService, read: true}
 
 # Every message Bookings sends: a template an administrator edits, resets and translates (Settings, Message templates). Times arrive written in the guest's or staff member's zone.
 messages:

@@ -24,8 +24,20 @@
     - {name: manage_page_url, type: url, label: Self-Service Page, description: "Your booking page's address; guest links become <address>?token=<token>. Empty: links point at this app's endpoints"}
     - {name: calendar, type: data, max_length: 64, label: Business Calendar, description: "A working calendar (Admin, Calendars): nobody is booked outside its open time, so its holidays close every service. Empty: staff hours alone decide"}
     - {name: signing_secret, type: secret, label: Link Signing Secret, description: "HMAC key signing staff calendar feed links; created on first use. Replacing it retires every feed link handed out"}
+    - {name: brand, type: link, to: Brand, description: "The workspace's brand the booking page wears (its logo, typeface, colours and footer); empty: the one its address gives"}
+  actions:
+    - name: allow_embedding
+      label: Allow Embedding
+      permission: write
+      condition: "doc.public_page"
+      params:
+        - {name: origins, type: text, label: Sites, description: "The sites that may show the booking page in a frame, one per line, as https://www.example.com (at most ten). Empty: none but the workspace's own addresses"}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {page: {type: string}, origins: {type: array, items: {type: string}}}}
+        completion: "The workspace's Embedding for the booking page (bookings/book) names exactly these sites, committed with this receipt; its next answer lets them show it in a frame"
   form:
-    - {label: Booking Page, fields: [public_page, approval_required, company, min_notice_minutes, max_advance_days, slot_interval_minutes]}
+    - {label: Booking Page, fields: [public_page, approval_required, company, brand, min_notice_minutes, max_advance_days, slot_interval_minutes]}
     - {label: Guest Self-Service, fields: [cancellation_window_hours, reschedule_window_hours, reminders, remind_staff]}
     - {label: Opening Days, fields: [calendar]}
     - {label: Links, collapsible: true, fields: [public_url, manage_page_url, signing_secret]}

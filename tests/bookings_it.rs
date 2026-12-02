@@ -3496,3 +3496,113 @@ async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
     assert!(t.texts(texts, Some(without)).await.is_empty(), "no number, no text");
     assert_eq!(t.texts(claims, Some(without)).await, ["email"]);
 }
+
+#[test]
+fn the_booking_page_for_customers_end_to_end() {
+    run(the_booking_page_for_customers());
+}
+
+/// S4-B1: every customer of the portal holds Booking Guest without being given it, and reaches through it only the
+/// bookings made with their own address, without the staff's side of them; cancelling there keeps to the guest window
+/// as the guest's link does, while staff cancel at any time. Allow Embedding keeps the workspace's Embedding for the
+/// booking page alone; the brand the settings name reaches the page.
+async fn the_booking_page_for_customers() {
+    let t = boot("guests", &[]).await;
+    let a = at_screen(&t.k, &t.admin).await;
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let settings = uid(
+        &t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await,
+    );
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let staff = t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@guests.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let service = |name: &'static str, window: i64| {
+        let (t, a, staff) = (&t, &a, &staff);
+        async move {
+            uid(&t
+                .insert(
+                    a,
+                    "BookingService",
+                    json!({"service_name": name, "duration_minutes": 60, "cancellation_window_hours": window, "staff": [{"staff": sid(staff)}]}),
+                )
+                .await)
+        }
+    };
+    // Cancelled online until the start; and up to a year before it, so three days ahead is inside the window.
+    let (open, strict) = (service("Open", 0).await, service("Strict", 8760).await);
+    let book = |svc: Uuid, hhmm: &'static str, email: &'static str| {
+        let t = &t;
+        async move {
+            let v = t.book(json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "A guest", "email": email})).await.expect("booked");
+            uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
+        }
+    };
+    let ann_open = book(open, "09:00", "ann@example.test").await;
+    let ann_strict = book(strict, "11:00", "ann@example.test").await;
+    let bea = book(open, "13:00", "bea@example.test").await;
+    // Portal people given no role at all.
+    let portal = |email: &'static str| {
+        let (t, a) = (&t, &a);
+        async move {
+            let id = t.k.create_user(a, email, email, None, &[], false).await.expect("user");
+            t.k.set_user_kind(a, id, "portal").await.expect("a portal person");
+            let version = t.k.token_version(t.tenant, id).await.expect("token version");
+            t.k.load_ctx(t.tenant, id, Some(version), "guests".into()).await.expect("ctx")
+        }
+    };
+    let (ann, cy) = (portal("ann@example.test").await, portal("cy@example.test").await);
+
+    // ───────────── guest_sees_only_own_bookings ─────────────
+    let mine = t.list(&ann, "Booking", json!([])).await.expect("her bookings");
+    let mut ids: Vec<Uuid> = mine.iter().map(uid).collect();
+    ids.sort();
+    let mut want = vec![ann_open, ann_strict];
+    want.sort();
+    assert_eq!(ids, want, "her own two");
+    assert!(mine.iter().all(|b| b.get("staff_email").is_none_or(Value::is_null) && b.get("notes").is_none_or(Value::is_null)), "{mine:?}");
+    assert!(matches!(t.k.get(&ann, "Booking", bea, false).await, Err(Error::NotFound(_) | Error::Forbidden(_))), "another guest's booking");
+    assert!(t.list(&cy, "Booking", json!([])).await.expect("none").is_empty(), "a customer with no bookings sees none");
+    assert!(!t.list(&ann, "BookingService", json!([])).await.expect("services").is_empty(), "the services, to read");
+    assert!(t.k.update(&ann, "Booking", ann_open, obj(json!({"guest_name": "Someone else"})), None).await.is_err(), "nothing to write");
+
+    // ───────────── guest_cancel_respects_window ─────────────
+    let e = t.action(&ann, "Booking", ann_strict, "cancel_booking", json!({})).await.unwrap_err();
+    assert!(messages(&e).contains("can no longer be cancelled online"), "{}", messages(&e));
+    assert!(t.action(&ann, "Booking", bea, "cancel_booking", json!({})).await.is_err(), "another guest's booking");
+    assert!(t.action(&cy, "Booking", ann_open, "cancel_booking", json!({})).await.is_err(), "not hers");
+    t.act(&ann, "Booking", ann_open, "cancel_booking", json!({"reason": "Cannot come"})).await;
+    let b = t.get("Booking", ann_open).await;
+    assert_eq!((b["status"].clone(), b["cancelled_by"].clone()), (json!("Cancelled"), json!("Guest")));
+    t.act(&t.admin, "Booking", ann_strict, "cancel_booking", json!({})).await;
+    assert_eq!(t.get("Booking", ann_strict).await["status"], json!("Cancelled"), "staff cancel inside the window");
+
+    // ───────────── allow_embedding_writes_bookings_book ─────────────
+    let out = t
+        .act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": " https://www.partner.example/ \nhttps://Shop.Example:8443\n\nhttps://www.partner.example"}))
+        .await;
+    assert_eq!(out, json!({"page": "bookings/book", "origins": ["https://www.partner.example", "https://shop.example:8443"]}));
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://www.partner.example", "https://shop.example:8443"]);
+    t.act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://only.example"})).await;
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://only.example"], "a second call replaces");
+    for bad in ["http://plain.example", "https://x.example/path", "javascript:alert(1)"] {
+        let e = t.action(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": bad})).await.unwrap_err();
+        assert!(messages(&e).contains("origins"), "{bad}: {}", messages(&e));
+    }
+    let staff_user = t.user("asha@guests.test", &["Bookings User"]).await;
+    assert!(t.action(&staff_user, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(), "not theirs to allow");
+    assert!(t.action(&ann, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(), "nor a customer's");
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://only.example"]);
+    t.act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": ""})).await;
+    assert!(t.k.embedders(t.tenant, "bookings/book").await.unwrap().is_empty(), "empty: none");
+    t.update(&a, "BookingSettings", settings, json!({"public_page": false})).await;
+    assert!(t.action(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://a.example"})).await.is_err(), "a closed page");
+    t.update(&a, "BookingSettings", settings, json!({"public_page": true})).await;
+
+    // ───────────── the brand the settings name reaches the page ─────────────
+    assert!(t.get_pub("/services").await["brand"].is_null(), "none named");
+    let brand = t.insert(&a, "Brand", json!({"brand_name": "Spa look", "primary_color": "#30a67d"})).await;
+    t.update(&a, "BookingSettings", settings, json!({"brand": sid(&brand)})).await;
+    let page = t.get_pub("/services").await;
+    assert_eq!(page["brand"]["name"], json!("Spa look"));
+    assert!(page["brand"]["css"].as_str().unwrap().starts_with("/_brand/guests/"), "{}", page["brand"]);
+}

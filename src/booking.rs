@@ -648,7 +648,9 @@ impl DocHook for BookingHook {
         let out = match name {
             "confirm" => confirm(hc.kernel, &engine, hc.tx, doc).await?,
             "reschedule" => reschedule(hc.kernel, &engine, hc.tx, doc, &parse_move(params)?, false).await?,
-            "cancel_booking" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), false, false).await?,
+            // A caller from outside the workspace (a customer through their portal role, S4-B1) is held to the guest
+            // window the booking page gives, as a guest's link is.
+            "cancel_booking" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), hc.ctx.outside, false).await?,
             "cancel_by_business" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), false, true).await?,
             "complete" => finish(hc.kernel, &engine, hc.tx, doc, "Completed").await?,
             "keep_despite_clash" => keep_despite_clash(hc.kernel, &engine, hc.tx, doc).await?,

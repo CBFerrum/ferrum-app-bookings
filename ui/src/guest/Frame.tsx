@@ -1,28 +1,29 @@
 // The public booking page's chrome: no bar and no sign-in (the platform serves it as a public page),
-// just the business's name over the page, and the few things every guest page shares.
+// the workspace's brand around the page (the kit's PublicFrame), and the few things every guest page shares.
 
-import { type ReactNode, useCallback, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { ApiError, bootstrap, t, isolate } from "@ferrum/client";
+import { ApiError, t, isolate, type PublicBrand } from "@ferrum/client";
 import { CalendarDays } from "lucide-react";
-import { StatePanel } from "@ferrum/kit";
+import { PublicFrame, StatePanel } from "@ferrum/kit";
 import { Failed } from "../states";
 import { browserZone, isZone, prefers12Hour } from "../zone";
 
-export function Frame({ children, wide }: { children: ReactNode; wide?: boolean }) {
-  const name = bootstrap()?.workspace.name;
+/** `brand`: the one Booking Settings name (its stylesheet is linked after the page's own); none: the one the address gives. */
+export function Frame({ children, wide, brand }: { children: ReactNode; wide?: boolean; brand?: PublicBrand | null }) {
+  const css = brand?.css;
+  useEffect(() => {
+    if (!css) return;
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = css;
+    document.head.appendChild(link);
+    return () => link.remove();
+  }, [css]);
   return (
-    <div className="gb-page">
-      <a className="skip-link" href="#main">
-        {t("Skip to content")}
-      </a>
-      <header className="gb-top">
-        <span className="gb-brand">{name ?? t("Bookings")}</span>
-      </header>
-      <main id="main" className={wide ? "gb-main gb-main-wide" : "gb-main"} tabIndex={-1}>
-        {children}
-      </main>
-    </div>
+    <PublicFrame brand={brand ?? undefined}>
+      <div className={wide ? "gb-page gb-main gb-main-wide" : "gb-page gb-main"}>{children}</div>
+    </PublicFrame>
   );
 }
 

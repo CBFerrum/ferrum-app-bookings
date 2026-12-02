@@ -8,7 +8,7 @@ use crate::{doc_id, int, obj, slots, time, token, ts};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use chrono_tz::Tz;
-use ferrum_domain::util::{id, rows, s, sys};
+use ferrum_domain::util::{elevated, id, rows, s, sys};
 use ferrum_kernel::{Access, Action, Ctx, Doc, DocHook, Error, FieldError, HookCtx, Result};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -266,12 +266,61 @@ impl DocHook for ResourceHook {
 
 pub struct SettingsHook;
 
+/// The booking page's address after the workspace, as the workspace's Embedding records name pages.
+pub(crate) const PAGE: &str = "bookings/book";
+
+/// Sets the sites that may show the booking page in a frame (the workspace's Embedding, which administrators keep): the
+/// booking page's own record only, never a page the caller names; none deletes it. Written as the system, inside the
+/// action's transaction.
+async fn allow_embedding(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result<Value> {
+    if !doc.get("public_page").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(Error::invalid("open the public booking page before other sites may show it"));
+    }
+    if hc.ctx.schema.entity("Embedding").is_none() {
+        return Err(Error::Unavailable("this workspace cannot let other sites show its pages".into()));
+    }
+    let typed = params.get("origins").and_then(Value::as_str).unwrap_or_default();
+    let mut origins: Vec<String> = Vec::new();
+    for line in typed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some(o) = ferrum_meta::published::frame_origin(line) else {
+            return Err(Error::field("origins", format!("'{line}' is not a site's address like https://www.example.com")));
+        };
+        if !origins.contains(&o) {
+            origins.push(o);
+        }
+    }
+    if origins.len() > 10 {
+        return Err(Error::field("origins", "at most ten sites"));
+    }
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("select id from e_embedding where tenant_id = $1 and page = $2").bind(hc.ctx.tenant).bind(PAGE).fetch_optional(&mut **hc.tx).await?;
+    let sys = elevated(hc.ctx);
+    match (existing, origins.is_empty()) {
+        (Some(id), true) => hc.kernel.delete_tx(&sys, hc.tx, "Embedding", id, None).await?,
+        (Some(id), false) => {
+            hc.kernel.update_tx(&sys, hc.tx, "Embedding", id, obj(json!({"origins": origins.join("\n")})), None).await?;
+        }
+        (None, true) => {}
+        (None, false) => {
+            hc.kernel.insert_tx(&sys, hc.tx, "Embedding", obj(json!({"page": PAGE, "origins": origins.join("\n"), "note": "Bookings: the booking page"}))).await?;
+        }
+    }
+    Ok(json!({"page": PAGE, "origins": origins}))
+}
+
 #[async_trait]
 impl DocHook for SettingsHook {
     async fn validate(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let mut errors = duplicates(doc, "reminders", "minutes_before", "is already a reminder");
         errors.extend(calendar_error(hc, s(doc, "calendar"), "calendar").await?);
         if errors.is_empty() { Ok(()) } else { Err(Error::Validation(errors)) }
+    }
+
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        match name {
+            "allow_embedding" => Ok(Some(allow_embedding(hc, doc, params).await?)),
+            _ => Ok(None),
+        }
     }
 }
 

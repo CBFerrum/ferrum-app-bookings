@@ -250,7 +250,7 @@ Everything Bookings adds is ordinary Ferrum metadata and Rust. Its records get l
 | **Booking Staff** | Someone guests book | Display name, email, IANA time zone, working hours, working calendar, outside calendar address, bio |
 | **Staff Time Off** | Time a person cannot be booked | Staff, from, to, reason, conflicting bookings |
 | **Booking Resource** | A room or equipment | Type, capacity, working calendar, active |
-| **Booking Settings** | One per workspace | Public page, manual confirmation, notice, advance, interval, windows, reminders, addresses, business calendar |
+| **Booking Settings** | One per workspace | Public page, manual confirmation, notice, advance, interval, windows, reminders, addresses, business calendar, brand; Allow Embedding names the sites that may show the page |
 | **Working Hours, Service Staff, Service Resource, Intake Question, Intake Answer, Booking Reminder** | Rows inside the records above | Weekday and times, who (with a priority and a weight), which room, question and type, answer, minutes before |
 
 Deposits add fields to Booking Service, Booking Settings and Booking (deposit percent, refund hours, hold minutes, kept percent, payment method, deposit, payment request, refund).
@@ -307,8 +307,8 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Editable message wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Booking written to Google or Outlook, two ways | 🟡⁸ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | A video meeting made per booking | 🟡⁹ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Embed on your own website | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Your logo and colours on the page | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Embed on your own website | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Your logo and colours on the page | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Front-desk schedule with drag to move | ✅ | ❌ | ✅ | 🟡 | ✅ | ❌ |
 | Mark who came, no-show rates | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Staff utilization report | ✅ | ✅ | ✅ | 🟡 | ✅ | 🟡 |
@@ -330,7 +330,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 ### 🚧 Where the leaders are still ahead
 
 - 📣 **Messages.** WhatsApp, and confirmations by text. Ferrum sends emails from message templates a workspace edits and translates, in-app notices, and reminders by text.
-- 🌐 **The website.** Embed snippets, logo and colours, and a returning-client area.
+- 🌐 **The website.** A cover image and staff photos on the page, and a popup or floating button to embed.
 - 📆 **Calendar sync.** Writing each booking into a Google or Outlook calendar and checking several outside calendars.
 - 👥 **Team scheduling.** Collective bookings, several people at one booking (Calendly, Cal.com).
 - 🎟️ **Stored value.** Packages, memberships, gift cards, tips and promo codes (Acuity, SimplyBook.me).
@@ -378,8 +378,11 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 - [ ] Staff told by email or push, not only in the app.
 
 **Booking page**
-- [ ] An embed snippet (inline, popup, floating button).
-- [ ] Logo, colours, cover image and staff photos on the page.
+- [x] Other sites the workspace allows show the booking page in a frame (Allow Embedding in Booking Settings).
+- [ ] A popup or floating button to embed.
+- [x] The workspace's brand (logo, colours, typeface, footer) on the booking page, the one Booking Settings name or the one its address gives.
+- [x] Customers signed in to the portal see their own bookings and cancel them within the guest window (role Booking Guest, held by every customer).
+- [ ] Cover image and staff photos on the page.
 - [ ] A returning-client area: my bookings, rebook, saved details.
 - [ ] A bot check beyond the hidden field and the rate limit.
 

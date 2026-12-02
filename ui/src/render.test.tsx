@@ -71,6 +71,18 @@ describe("the booking page", () => {
     expect(html).toContain("service=svc-1");
   });
 
+  it("wrapped_in_public_frame: wears the brand the settings name, its footer and its links", () => {
+    const qc = client();
+    const brand = { id: "br-1", name: "Glow Spa", css: "/_brand/acme/br-1.css?v=1", logo: "/files/public/logo", logo_dark: null, favicon: null, footer_text: "Open daily", links: [{ label: "Prices", url: "https://glow.example/prices" }, { label: "Bad", url: "javascript:alert(1)" }] };
+    qc.setQueryData(["gb-catalog", "acme"], { ...catalog, brand });
+    const html = draw(qc, "/book/acme", <BookPage />, "/book/:tenant");
+    expect(html).toContain('alt="Glow Spa"');
+    expect(html).toContain("Open daily");
+    expect(html).toContain("https://glow.example/prices");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain("What would you like to book?");
+  });
+
   it("goes straight to the times when there is one service", () => {
     const qc = client();
     qc.setQueryData(["gb-catalog", "acme"], { ...catalog, services: [catalog.services[0]] });
