@@ -9,6 +9,7 @@
   kind: settings
   module: bookings
   description: "How bookings are offered and kept: the public page, notice and advance limits, the slot grid, guest self-service windows, reminders and links."
+  agent: {money: false, decides: true, sends: false}
   fields:
     - {name: company, type: link, to: Company, description: "Company bookings are invoiced from (a booking may name another)"}
     - {name: public_page, type: check, label: Public Booking Page, description: "Open the public booking endpoints (services, free slots, booking, guest self-service). Off: they answer 404. Staff calendar feeds work either way"}
@@ -24,8 +25,21 @@
     - {name: manage_page_url, type: url, label: Self-Service Page, description: "Your booking page's address; guest links become <address>?token=<token>. Empty: links point at this app's endpoints"}
     - {name: calendar, type: data, max_length: 64, label: Business Calendar, description: "A working calendar (Admin, Calendars): nobody is booked outside its open time, so its holidays close every service. Empty: staff hours alone decide"}
     - {name: signing_secret, type: secret, label: Link Signing Secret, description: "HMAC key signing staff calendar feed links; created on first use. Replacing it retires every feed link handed out"}
+    - {name: brand, type: link, to: Brand, description: "The workspace's brand the booking page wears (its logo, typeface, colours and footer); empty: the one its address gives"}
+  actions:
+    - name: allow_embedding
+      label: Allow Embedding
+      permission: write
+      condition: "doc.public_page"
+      params:
+        - {name: origins, type: text, label: Sites, description: "The sites that may show the booking page in a frame, one per line, as https://www.example.com (at most ten). Empty: none but the workspace's own addresses"}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {page: {type: string}, origins: {type: array, items: {type: string}}}}
+        completion: "The workspace's Embedding for the booking page (bookings/book) names exactly these sites, committed with this receipt; its next answer lets them show it in a frame"
+        agent: {money: false, destructive: false, decides: true}
   form:
-    - {label: Booking Page, fields: [public_page, approval_required, company, min_notice_minutes, max_advance_days, slot_interval_minutes]}
+    - {label: Booking Page, fields: [public_page, approval_required, company, brand, min_notice_minutes, max_advance_days, slot_interval_minutes]}
     - {label: Guest Self-Service, fields: [cancellation_window_hours, reschedule_window_hours, reminders, remind_staff]}
     - {label: Opening Days, fields: [calendar]}
     - {label: Links, collapsible: true, fields: [public_url, manage_page_url, signing_secret]}
@@ -36,6 +50,7 @@
   module: bookings
   title_field: location_name
   description: "A place the business takes bookings at. Staff, rooms and services that name it are its own; those that name none are everywhere."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: location_name, type: data, required: true, unique: true, in_list: true, max_length: 140}
     - {name: active, type: check, default: true, in_list: true, in_filter: true, description: "Inactive locations are not offered for new bookings"}
@@ -56,6 +71,7 @@
   module: bookings
   title_field: resource_name
   description: "A room or piece of equipment services need. Capacity is how many bookings or class sessions can use it at the same time."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: resource_name, type: data, required: true, unique: true, in_list: true, max_length: 140}
     - {name: resource_type, type: select, options: [Room, Equipment, Vehicle, Other], default: Room, required: true, in_list: true, in_filter: true}
@@ -82,6 +98,7 @@
   title_field: display_name
   search_fields: [email]
   description: "Someone guests book. Working hours are read in the staff member's own time zone."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: display_name, type: data, required: true, in_list: true, max_length: 140, description: "Name guests see"}
     - {name: email, type: email, required: true, unique: true, in_list: true, description: "The Ferrum user this is: they see their own bookings, get notified, and organize calendar invitations"}
@@ -104,6 +121,7 @@
         effect: transactional_action
         returns: {type: object, properties: {url: {type: string}, path: {type: string}, expires_at: {type: string}, note: {type: string}}}
         completion: "A signed calendar feed link for this staff member, valid a year, committed with this receipt (the workspace's signing key is made on first use); only the staff member or a bookings manager gets it"
+        agent: {money: false, destructive: false, decides: false}
     - name: rotate_calendar_feed
       label: Reset Calendar Feed Link
       permission: read
@@ -112,6 +130,7 @@
         effect: transactional_action
         returns: {type: object, properties: {url: {type: string}, path: {type: string}, expires_at: {type: string}, note: {type: string}}}
         completion: "Every earlier feed link of this staff member stops working and a new one is given, committed with this receipt (only the staff member or a bookings manager may)"
+        agent: {money: false, destructive: true, decides: false}
   form:
     - {label: Staff, fields: [display_name, email, time_zone, active, location, bio]}
     - {label: Working Hours, fields: [calendar, working_hours]}
@@ -126,6 +145,7 @@
   title_field: staff_name
   owner_fields: [staff_email]
   description: "Time a staff member cannot be booked. Bookings already inside it stay (see Conflicting Bookings) until rescheduled or cancelled."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: staff, type: link, to: BookingStaff, required: true, on_delete: cascade, in_list: true, in_filter: true}
     - {name: staff_name, type: data, read_only: true, in_list: true}
@@ -168,6 +188,7 @@
   module: bookings
   title_field: service_name
   description: "What guests book: an appointment (one seat) or a group class (several seats per session), with its duration, buffers, price, staff, resources and intake questions."
+  agent: {money: false, decides: false, sends: false}
   fields:
     - {name: service_name, type: data, required: true, unique: true, in_list: true, max_length: 140}
     - {name: active, type: check, default: true, in_list: true, in_filter: true, description: "Only active services can be booked"}
@@ -230,6 +251,7 @@
   search_fields: [service_name, staff_name]
   owner_fields: [staff_email]
   description: "One dated session of a group class, scheduled before anyone books it: its teacher, its seats and its room. It holds the teacher's time from the moment it is scheduled."
+  agent: {money: false, decides: false, sends: false, external: [update]}
   fields:
     - {name: service, type: link, to: BookingService, required: true, in_filter: true}
     - {name: service_name, type: data, read_only: true, in_list: true}
@@ -261,6 +283,7 @@
         effect: transactional_action
         returns: {type: object, properties: {session: {type: string, format: uuid}, cancelled: {type: array, items: {type: string, format: uuid}}}}
         completion: "The session is Cancelled and every booking and waitlist place in it is cancelled, committed with this receipt; a paid deposit comes back in full; each guest is told once by the next upkeep round"
+        agent: {money: false, destructive: true, decides: true}
     - name: move
       label: Move
       permission: write
@@ -274,6 +297,7 @@
         effect: transactional_action
         returns: {type: object, properties: {session: {type: string, format: uuid}, moved: {type: integer}}}
         completion: "The session and every booking in it are at the new time, teacher and room, committed with this receipt; each guest with a seat is told once"
+        agent: {money: false, destructive: false, decides: false}
     - name: repeat
       label: Repeat
       permission: write
@@ -286,6 +310,7 @@
         effect: transactional_action
         returns: {type: object, properties: {series: {type: string}, scheduled: {type: array}, skipped: {type: array}}}
         completion: "The later sessions are Scheduled and share this session's series, committed with this receipt; with skipping, the dates that were taken are listed"
+        agent: {money: false, destructive: false, decides: false}
   form:
     - {label: Session, fields: [service, staff, start_time, end_time, capacity, resource, booking_location, status]}
     - {label: History, collapsible: true, fields: [series, cancellation_reason]}
@@ -307,6 +332,7 @@
   search_fields: [guest_email, guest_phone, service_name, staff_name]
   owner_fields: [staff_email]
   description: "An appointment or a seat in a class. Times change only through the Reschedule action, statuses through the actions; the database refuses double bookings."
+  agent: {money: false, decides: false, sends: false, external: [create, update]}
   fields:
     - {name: service, type: link, to: BookingService, required: true, in_filter: true}
     - {name: service_name, type: data, read_only: true, in_list: true}
@@ -367,6 +393,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking is Confirmed, committed with this receipt; the guest is told once by the next upkeep round"
+        agent: {money: false, destructive: false, decides: true}
     # Moved on the schedule, which offers the free times (a record page has no date and time to give).
     - {name: reschedule, label: Reschedule, permission: write, hidden: true, condition: "doc.status == 'Pending' || doc.status == 'Confirmed'"}
     - name: cancel_booking
@@ -379,6 +406,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking is Cancelled as the guest's cancellation (cancelled_by Guest, also when staff cancel for a guest who phoned: a paid deposit is settled by the service's terms), committed with this receipt; a freed class seat goes to the waitlist; the guest is told once by the next upkeep round"
+        agent: {money: false, destructive: true, decides: false}
     - name: cancel_by_business
       label: We Cancel It
       permission: write
@@ -390,6 +418,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, cancelled_by: {type: string}}}
         completion: "The booking is Cancelled with cancelled_by Business, committed with this receipt; a paid deposit is credited and asked back in full whatever the service's terms; the guest is told once by the next upkeep round"
+        agent: {money: false, destructive: true, decides: true}
     - name: keep_despite_clash
       label: Keep Despite the Clash
       permission: write
@@ -399,6 +428,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking stays at its time and is no longer marked as clashing there, committed with this receipt"
+        agent: {money: false, destructive: false, decides: true}
     - name: complete
       label: Mark Completed
       permission: write
@@ -407,6 +437,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking is Completed, committed with this receipt; refused before it starts"
+        agent: {money: false, destructive: false, decides: false}
     - name: mark_no_show
       label: Mark No Show
       permission: write
@@ -415,6 +446,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking is No Show, committed with this receipt; refused before it starts"
+        agent: {money: false, destructive: false, decides: false}
     - name: make_sales_invoice
       label: Create Sales Invoice
       permission: write
@@ -423,6 +455,7 @@
         effect: transactional_action
         returns: {type: object, properties: {entity: {type: string}, id: {type: string, format: uuid}, number: {type: string}}}
         completion: "A draft Sales Invoice of the booking's company for the item times the seats at the booked rate, linked to the booking, committed with this receipt; a booking without a customer gets one (a public booking a customer of its own); refused while a draft or submitted one exists (needs Sales Invoice create)"
+        agent: {money: false, destructive: false, decides: false}
     - name: guest_link
       label: Guest Self-Service Link
       permission: write
@@ -431,6 +464,7 @@
         effect: transactional_action
         returns: {type: object, properties: {token: {type: string}, url: {type: string}, api: {type: string}, expires_at: {type: string}, note: {type: string}}}
         completion: "A new self-service link for the guest, valid until 30 days after the booking ends, committed with this receipt; earlier links keep working"
+        agent: {money: false, destructive: false, decides: false}
     - name: repeat
       label: Repeat
       permission: write
@@ -443,6 +477,7 @@
         effect: transactional_action
         returns: {type: object, properties: {series: {type: string}, booked: {type: array}, skipped: {type: array}}}
         completion: "The later bookings are made at the same local time, with the same service, staff, seats and guest, and share this booking's series, committed with this receipt; with skipping, the dates that were taken are listed"
+        agent: {money: false, destructive: false, decides: false}
     - name: cancel_series
       label: Cancel This and Later
       permission: write
@@ -453,6 +488,7 @@
         effect: transactional_action
         returns: {type: object, properties: {cancelled: {type: array}}}
         completion: "This booking and the later active ones of its series are Cancelled, each as the guest's cancellation (a paid deposit settled by the service's terms), committed with this receipt; freed class seats go to the waitlist; each guest is told once by the next upkeep round"
+        agent: {money: false, destructive: true, decides: false}
   form:
     - {label: Booking, fields: [service, service_name, staff, staff_name, start_time, end_time, seats, status, source, join_waitlist, resource, booking_location]}
     - {label: Guest, fields: [customer, guest_name, guest_email, guest_phone, guest_time_zone, guest_language, notes]}

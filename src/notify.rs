@@ -269,6 +269,52 @@ async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, s
     Ok(true)
 }
 
+/// Texts the guest their reminder when they gave a number, through the platform's text channel (the Telecom app or a
+/// provider the workspace connected; the platform keeps consent, opt-outs, quiet hours and limits). `false` when the guest
+/// gave no number or nothing could take it.
+async fn text_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings) -> Result<bool> {
+    let Some(phone) = s(b, "guest_phone").map(str::trim).filter(|p| !p.is_empty()) else { return Ok(false) };
+    let st = &st.clone().reached(k, ctx.tenant).await;
+    let bid = id(b, "id").ok_or_else(|| Error::internal("booking without id"))?;
+    let root = settings::site_root(tx, ctx.tenant).await?;
+    let token = token::mint(tx, ctx.tenant, bid).await?;
+    let tz = guest_zone(b, ctx);
+    let values = json!({
+        "when": time(b, "start_time").map(|t| when(t, tz)).unwrap_or_default(),
+        "until": time(b, "end_time").map(|t| t.with_timezone(&tz).format("%H:%M").to_string()).unwrap_or_default(),
+        "manage_link": st.manage_link(&root, &token),
+        "calendar_link": st.absolute(&format!("{root}/manage/{token}/booking.ics")),
+    });
+    let m = Message {
+        template: template_for(Guest::Reminder, false).into(),
+        entity: Some("Booking".into()),
+        record: Some(bid),
+        to: vec![Recipient {
+            phone: Some(phone.to_string()),
+            language: s(b, "guest_language").map(str::to_string),
+            time_zone: s(b, "guest_time_zone").map(str::to_string),
+            ..Default::default()
+        }],
+        channels: vec!["text".into()],
+        values: values.as_object().cloned().unwrap_or_default(),
+        ..Default::default()
+    };
+    match messages::send(k, tx, ctx, &m).await {
+        Ok(sent) => {
+            if let Some(skipped) = sent.iter().find(|x| x.state != "queued") {
+                tracing::warn!(booking = %bid, "guest text not sent: {:?}", skipped.reason);
+            }
+            Ok(sent.iter().any(|x| x.channel == "text" && x.state == "queued"))
+        }
+        // A number the platform cannot use, or no way to send text: the reminder goes by email alone.
+        Err(e @ (Error::Validation(_) | Error::Invalid(_) | Error::Forbidden(_) | Error::Unavailable(_))) => {
+            tracing::warn!(booking = %bid, "guest text not sent: {e}");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Tells the staff member in-app, in the words of the notice's template: unless they made the change themselves.
 pub(crate) async fn tell_staff(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, note: StaffNote) -> Result<bool> {
     let tenant = ctx.tenant;
@@ -377,8 +423,15 @@ async fn remind_one(k: &Kernel, ctx: &Ctx, bid: Uuid, start: Instant, due: &[i64
     if let Some(nearest) = due.first().copied()
         && claim(&mut tx, ctx.tenant, bid, "reminder", &key(nearest), "pending").await?
     {
-        let channels: &[&str] = if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st).await? { &["email"] } else { &[] };
-        set_channel(&mut tx, ctx.tenant, bid, "reminder", &key(nearest), channels).await?;
+        // By email and by text, each where the guest gave the address, under the one claim: at most once each.
+        let mut channels: Vec<&str> = Vec::new();
+        if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st).await? {
+            channels.push("email");
+        }
+        if text_guest(k, ctx, &mut tx, &b, &st).await? {
+            channels.push("text");
+        }
+        set_channel(&mut tx, ctx.tenant, bid, "reminder", &key(nearest), &channels).await?;
         sent = channels.len();
     }
     for m in due.iter().skip(1) {

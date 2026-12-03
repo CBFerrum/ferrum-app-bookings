@@ -52,37 +52,15 @@
 
 /* ══════════════ the public booking page ══════════════ */
 
+/* Inside the kit's PublicFrame, which draws the brand's header, footer and the page's background. */
 .gb-page {
-  display: flex;
-  flex-direction: column;
-  min-height: 100dvh;
-  background: var(--bg);
   color: var(--text);
 }
 
-.gb-top {
-  padding: 0.875rem max(1rem, env(safe-area-inset-right)) 0.875rem max(1rem, env(safe-area-inset-left));
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.gb-brand {
-  display: block;
-  width: min(100%, 64rem);
-  margin: 0 auto;
-  font-size: var(--text-lg);
-  font-weight: 650;
-}
-
 .gb-main {
-  flex: 1;
   width: min(100%, 44rem);
   margin: 0 auto;
-  padding: 1.25rem max(1rem, env(safe-area-inset-right)) calc(3rem + env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
-}
-
-.gb-main:focus {
-  outline: none;
+  padding-bottom: calc(2rem + env(safe-area-inset-bottom));
 }
 
 .gb-main-wide {

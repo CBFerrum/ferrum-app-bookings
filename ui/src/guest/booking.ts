@@ -3,7 +3,7 @@
 // form needs checked, the server's complaints put beside the field they are about, and the links
 // that put a booking in a guest's calendar. Pure, so it is tested without a page.
 
-import { ApiError, t } from "@ferrum/client";
+import { ApiError, t, type PublicBrand } from "@ferrum/client";
 
 export type AnswerType = "Text" | "Long Text" | "Number" | "Yes/No" | "Choice";
 
@@ -53,6 +53,8 @@ export interface Catalog {
   /** The business's active locations; none when it has none. */
   locations?: Place[];
   services: Service[];
+  /** The brand Booking Settings name; none: the one the page's address gives. */
+  brand?: PublicBrand | null;
 }
 
 /** The location in the address when it is one of the catalog's; the only one when there is one; else none. */

@@ -1269,7 +1269,12 @@ async fn deposits() {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     // Commerce's own packages (its Store Subscriptions connector needs Finance, which this test leaves out).
-    packages.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+    packages.extend(
+        ferrum_app_commerce::packages()
+            .expect("Commerce's packages")
+            .into_iter()
+            .filter(|p| !["commerce_subscriptions", "commerce_telecom"].contains(&p.name())),
+    );
     packages.extend(ferrum_app_bookings::packages().expect("app packages"));
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
@@ -1592,7 +1597,12 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     if commerce {
-        packages.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+        packages.extend(
+            ferrum_app_commerce::packages()
+                .expect("Commerce's packages")
+                .into_iter()
+                .filter(|p| p.name() != "commerce_subscriptions" && (extra.contains(&"telecom") || p.name() != "commerce_telecom")),
+        );
     }
     packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| commerce || p.name() != "bookings_payments"));
     // "comms_app" is the real Mail, Chat and Calendar app (for the meetings it makes); otherwise the stand-in.
@@ -1602,12 +1612,22 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     } else {
         packages.push(mail_stand_in());
     }
+    // The Telecom app, whose simulator serves the workspace's text channel.
+    let telecom = extra.contains(&"telecom");
+    if telecom {
+        packages.extend(ferrum_app_telecom::packages().expect("Telecom's packages"));
+    }
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
     let erp_packages: Vec<String> = ferrum_app_erp::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
     hooks.app("erp", &[], ferrum_app_erp::register);
     hooks.own("erp", &erp_packages);
+    if telecom {
+        hooks.app("telecom", &[], ferrum_app_telecom::register);
+        let telecom_packages: Vec<String> = ferrum_app_telecom::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.own("telecom", &telecom_packages);
+    }
     if real_comms {
         hooks.app("comms", &[], |h| {
             ferrum_app_comms::register(h);
@@ -1625,7 +1645,13 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     hooks.app("bookings", &bookings_packages, ferrum_app_bookings::register);
     hooks.own("bookings", &bookings_packages);
     set_report_sources();
-    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), mailer).await.expect("boot");
+    // Telecom's channel is called back at the server's own address: one on this machine, which a development server may call.
+    let settings = if telecom {
+        KernelSettings { public_url: Some("http://127.0.0.1:9".into()), webhooks_allow_private: true, ..Default::default() }
+    } else {
+        KernelSettings::default()
+    };
+    let k = Kernel::boot(db, catalog, hooks, settings, mailer).await.expect("boot");
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let mut installed = vec!["bookings".to_string()];
     installed.extend(extra.iter().map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()));
@@ -2311,6 +2337,9 @@ async fn guests_become_clients() {
     let a = t.admin.clone();
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    // ERP finds a staff booking's customer through an operation its company carries (bookings-interapp).
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    t.insert(&a, "Company", json!({"company_name": "Visit Clinic", "abbr": "VC", "default_currency": inr["id"]})).await;
     t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await;
     let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
     let staff =
@@ -3391,4 +3420,221 @@ async fn report_readability() {
     assert!(mine["rows"].as_array().unwrap().iter().all(|r| r.get("amount").is_none()) && mine["totals"].get("amount").is_none(), "{mine}");
     let full = run(&a, "bookings_summary", None).await.unwrap();
     assert!(names(&full).contains(&"amount".to_string()) && full["rows"][0].get("amount").is_some());
+}
+
+/// `ctx`'s person at a screen, as the server makes one for the browser's session cookie: what a decision only a person
+/// makes asks for (connecting a text channel, allowing other sites).
+async fn at_screen(k: &Kernel, ctx: &Ctx) -> Ctx {
+    use ferrum_kernel::zones::{Credential, Entry, Placed, Zones};
+    let entry = Arc::new(Entry { zones: Arc::new(Zones::default()), placed: Placed::Nowhere, address: "10.1.2.3".into(), credential: Credential::Cookie });
+    k.request_ctx_as(ctx.tenant, ctx.user, None, ctx.request_id.clone(), &entry, true).await.expect("at a screen")
+}
+
+/// Every job due, taking only rows no other runner holds.
+async fn run_jobs(k: &Kernel) {
+    for _ in 0..20 {
+        let mut tx = k.db.system_tx().await.expect("tx");
+        sqlx::query("update job set run_at = now() where id in (select id from job where status = 'queued' and run_at > now() for update skip locked)")
+            .execute(&mut *tx)
+            .await
+            .expect("jobs due");
+        tx.commit().await.expect("commit");
+        if k.run_jobs_once(4).await.unwrap_or(0) == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_reminder_goes_by_text_when_the_guest_gave_a_number_end_to_end() {
+    run(a_reminder_goes_by_text_when_the_guest_gave_a_number());
+}
+
+/// S2-B1: a guest who gave a number gets their reminder by text as well as by email, through the workspace's text
+/// channel (here the Telecom app's simulator), once; a guest who gave none gets the email alone.
+async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
+    ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
+    let t = boot("texts", &["telecom", "comms"]).await;
+    let a = t.admin.clone();
+    // The simulator becomes the text channel: by Telecom's upkeep where it is open, else by the administrator.
+    ferrum_app_telecom::maintenance(&t.k, t.tenant).await.expect("Telecom's upkeep");
+    run_jobs(&t.k).await;
+    let text_on = || async { t.k.message_channels(&a).await.unwrap().iter().any(|c| c["kind"] == "text" && c["enabled"] == true) };
+    if !text_on().await {
+        let account = t.k.list(&a, "TelecomAccount", &Default::default()).await.expect("accounts").rows.first().cloned().expect("Telecom's account");
+        let screen = at_screen(&t.k, &a).await;
+        t.k.run_action(&screen, "TelecomAccount", uid(&account), "connect_channels", json!({"kinds": "text"})).await.expect("connected");
+        run_jobs(&t.k).await;
+    }
+    assert!(text_on().await, "the simulator serves the text channel");
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    t.insert(
+        &a,
+        "BookingSettings",
+        json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60, "reminders": [{"minutes_before": 60}]}),
+    )
+    .await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@texts.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let svc = uid(&t.insert(&a, "BookingService", json!({"service_name": "Visit", "duration_minutes": 60, "staff": [{"staff": sid(&staff)}]})).await);
+    let book = |hhmm: &'static str, extra: Value| {
+        let t = &t;
+        async move {
+            let mut body = json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "Ravi Kumar", "email": "ravi@example.test"});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                body[k] = v;
+            }
+            let v = t.book(body).await.expect("booked");
+            uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
+        }
+    };
+    let with_number = book("10:00", json!({"phone": "+91 98200 12345"})).await;
+    let without = book("12:00", json!({"email": "mira@example.test"})).await;
+    let texts = "select template || '/' || channel || '/' || state from message_send where tenant_id = $1 and channel = 'text' and record_id = $2";
+    let claims = "select channel from bookings_notice where tenant_id = $1 and booking_id = $2 and kind = 'reminder'";
+    for _ in 0..2 {
+        t.maintain(local(ist, day, "10:00") - Duration::minutes(59)).await;
+    }
+    assert_eq!(t.texts(texts, Some(with_number)).await, ["bookings.guest_reminder/text/queued"], "one text, once");
+    assert_eq!(t.texts(claims, Some(with_number)).await, ["email+text"]);
+    let body: String = {
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        // What goes out, held on the send until the channel has it; to the number in international form.
+        let b = sqlx::query_scalar(
+            "select (pending->'message'->>'text') || ' to ' || recipient from message_send where tenant_id = $1 and channel = 'text' and record_id = $2",
+        )
+        .bind(t.tenant)
+        .bind(with_number)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        b
+    };
+    assert!(body.starts_with("Reminder: Visit, ") && body.contains("View, move or cancel: ") && body.ends_with(" to +919820012345"), "{body}");
+    t.maintain(local(ist, day, "12:00") - Duration::minutes(59)).await;
+    assert!(t.texts(texts, Some(without)).await.is_empty(), "no number, no text");
+    assert_eq!(t.texts(claims, Some(without)).await, ["email"]);
+}
+
+#[test]
+fn the_booking_page_for_customers_end_to_end() {
+    run(the_booking_page_for_customers());
+}
+
+/// S4-B1: every customer of the portal holds Booking Guest without being given it, and reaches through it only the
+/// bookings made with their own address, without the staff's side of them; cancelling there keeps to the guest window
+/// as the guest's link does, while staff cancel at any time. Allow Embedding keeps the workspace's Embedding for the
+/// booking page alone; the brand the settings name reaches the page.
+async fn the_booking_page_for_customers() {
+    let t = boot("guests", &[]).await;
+    let a = at_screen(&t.k, &t.admin).await;
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let settings =
+        uid(&t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await);
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@guests.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let service = |name: &'static str, window: i64| {
+        let (t, a, staff) = (&t, &a, &staff);
+        async move {
+            uid(&t
+                .insert(
+                    a,
+                    "BookingService",
+                    json!({"service_name": name, "duration_minutes": 60, "cancellation_window_hours": window, "staff": [{"staff": sid(staff)}]}),
+                )
+                .await)
+        }
+    };
+    // Cancelled online until the start; and up to a year before it, so three days ahead is inside the window.
+    let (open, strict) = (service("Open", 0).await, service("Strict", 8760).await);
+    let book = |svc: Uuid, hhmm: &'static str, email: &'static str| {
+        let t = &t;
+        async move {
+            let v =
+                t.book(json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "A guest", "email": email})).await.expect("booked");
+            uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
+        }
+    };
+    let ann_open = book(open, "09:00", "ann@example.test").await;
+    let ann_strict = book(strict, "11:00", "ann@example.test").await;
+    let bea = book(open, "13:00", "bea@example.test").await;
+    // Portal people given no role at all.
+    let portal = |email: &'static str| {
+        let (t, a) = (&t, &a);
+        async move {
+            let id = t.k.create_user(a, email, email, None, &[], false).await.expect("user");
+            t.k.set_user_kind(a, id, "portal").await.expect("a portal person");
+            let version = t.k.token_version(t.tenant, id).await.expect("token version");
+            t.k.load_ctx(t.tenant, id, Some(version), "guests".into()).await.expect("ctx")
+        }
+    };
+    let (ann, cy) = (portal("ann@example.test").await, portal("cy@example.test").await);
+
+    // ───────────── guest_sees_only_own_bookings ─────────────
+    let mine = t.list(&ann, "Booking", json!([])).await.expect("her bookings");
+    let mut ids: Vec<Uuid> = mine.iter().map(uid).collect();
+    ids.sort();
+    let mut want = vec![ann_open, ann_strict];
+    want.sort();
+    assert_eq!(ids, want, "her own two");
+    assert!(mine.iter().all(|b| b.get("staff_email").is_none_or(Value::is_null) && b.get("notes").is_none_or(Value::is_null)), "{mine:?}");
+    assert!(matches!(t.k.get(&ann, "Booking", bea, false).await, Err(Error::NotFound(_) | Error::Forbidden(_))), "another guest's booking");
+    assert!(t.list(&cy, "Booking", json!([])).await.expect("none").is_empty(), "a customer with no bookings sees none");
+    assert!(!t.list(&ann, "BookingService", json!([])).await.expect("services").is_empty(), "the services, to read");
+    assert!(t.k.update(&ann, "Booking", ann_open, obj(json!({"guest_name": "Someone else"})), None).await.is_err(), "nothing to write");
+
+    // ───────────── guest_cancel_respects_window ─────────────
+    let e = t.action(&ann, "Booking", ann_strict, "cancel_booking", json!({})).await.unwrap_err();
+    assert!(messages(&e).contains("can no longer be cancelled online"), "{}", messages(&e));
+    assert!(t.action(&ann, "Booking", bea, "cancel_booking", json!({})).await.is_err(), "another guest's booking");
+    assert!(t.action(&cy, "Booking", ann_open, "cancel_booking", json!({})).await.is_err(), "not hers");
+    t.act(&ann, "Booking", ann_open, "cancel_booking", json!({"reason": "Cannot come"})).await;
+    let b = t.get("Booking", ann_open).await;
+    assert_eq!((b["status"].clone(), b["cancelled_by"].clone()), (json!("Cancelled"), json!("Guest")));
+    t.act(&t.admin, "Booking", ann_strict, "cancel_booking", json!({})).await;
+    assert_eq!(t.get("Booking", ann_strict).await["status"], json!("Cancelled"), "staff cancel inside the window");
+
+    // ───────────── allow_embedding_writes_bookings_book ─────────────
+    let out = t
+        .act(
+            &a,
+            "BookingSettings",
+            settings,
+            "allow_embedding",
+            json!({"origins": " https://www.partner.example/ \nhttps://Shop.Example:8443\n\nhttps://www.partner.example"}),
+        )
+        .await;
+    assert_eq!(out, json!({"page": "bookings/book", "origins": ["https://www.partner.example", "https://shop.example:8443"]}));
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://www.partner.example", "https://shop.example:8443"]);
+    t.act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://only.example"})).await;
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://only.example"], "a second call replaces");
+    for bad in ["http://plain.example", "https://x.example/path", "javascript:alert(1)"] {
+        let e = t.action(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": bad})).await.unwrap_err();
+        assert!(messages(&e).contains("origins"), "{bad}: {}", messages(&e));
+    }
+    let staff_user = t.user("asha@guests.test", &["Bookings User"]).await;
+    assert!(
+        t.action(&staff_user, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(),
+        "not theirs to allow"
+    );
+    assert!(t.action(&ann, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://evil.example"})).await.is_err(), "nor a customer's");
+    assert_eq!(t.k.embedders(t.tenant, "bookings/book").await.unwrap(), ["https://only.example"]);
+    t.act(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": ""})).await;
+    assert!(t.k.embedders(t.tenant, "bookings/book").await.unwrap().is_empty(), "empty: none");
+    t.update(&a, "BookingSettings", settings, json!({"public_page": false})).await;
+    assert!(t.action(&a, "BookingSettings", settings, "allow_embedding", json!({"origins": "https://a.example"})).await.is_err(), "a closed page");
+    t.update(&a, "BookingSettings", settings, json!({"public_page": true})).await;
+
+    // ───────────── the brand the settings name reaches the page ─────────────
+    assert!(t.get_pub("/services").await["brand"].is_null(), "none named");
+    let brand = t.insert(&a, "Brand", json!({"brand_name": "Spa look", "primary_color": "#30a67d"})).await;
+    t.update(&a, "BookingSettings", settings, json!({"brand": sid(&brand)})).await;
+    let page = t.get_pub("/services").await;
+    assert_eq!(page["brand"]["name"], json!("Spa look"));
+    assert!(page["brand"]["css"].as_str().unwrap().starts_with("/_brand/guests/"), "{}", page["brand"]);
 }

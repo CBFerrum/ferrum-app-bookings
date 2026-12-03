@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.16.4-0e7490?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.17.0-0e7490?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -37,7 +37,7 @@ Ferrum Bookings is for clinics, studios, salons, consultants and any team that s
 
 | | |
 |---|---|
-| **Version** | 0.16.4 (Booking Deposits connector 0.3.0) |
+| **Version** | 0.17.0 (Booking Deposits connector 0.3.0) |
 | **Kind** | Its own interface at `/bookings/` for the team, and a public booking page at `/bookings/book/{workspace}`. Records open in the platform's records screens |
 | **What it adds** | 15 entities (8 you work with, 7 that sit inside them), 2 roles, 3 reports, 1 menu module, 2 packages (`bookings`, `bookings_payments`), 1 payments connector, 2 SQL files |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5` and [ERP](https://github.com/CBFerrum/ferrum-app-erp) `>=0.1` (installing Bookings installs ERP) |
@@ -132,7 +132,7 @@ Ferrum Bookings is for clinics, studios, salons, consultants and any team that s
 - **If it was taken while they typed.** Confirm is disabled with a message, and the server's complaints sit beside the field.
 - **Waitlist for a full class.** A guest can join the waitlist instead of failing.
 - **Their own booking page.** Every link shows the booking, lets the guest add it to a calendar (`.ics`), move it or cancel it. A cancel or move is allowed up to the configured number of hours before the start.
-- **Guests become customers.** A booking made on the public page gets an ERP customer of its own, made from the name, email and phone the guest typed: a typed address proves nothing, so it never finds an existing customer (whose history and account a stranger would otherwise reach), and its invoices and deposit are that customer's. A booking staff make finds the guest's ERP customer by email or phone digits, or makes one, as ERP finds a person's: never a customer a web shop's guest checkout made, and one for bookings at the same moment.
+- **Guests become customers.** A booking made on the public page gets an ERP customer of its own, made from the name, email and phone the guest typed: a typed address proves nothing, so it never finds an existing customer (whose history and account a stranger would otherwise reach), and its invoices and deposit are that customer's. A booking staff make asks ERP for the guest's customer through ERP's operation `selling.company.customer_for` (declared in `uses`, never ERP's code): found by email or phone digits, or made, as ERP finds a person's: never a customer a web shop's guest checkout made, and one for bookings at the same moment.
 - **Spam guard.** A hidden field and a limit of 30 writes per 10 minutes per address and workspace.
 - **Your own page.** Booking Settings can point guest links at a page of your own instead of the app's page.
 - **Switch off.** With the public page off, every public address answers not found. Staff calendar feeds keep working.
@@ -179,7 +179,7 @@ Ferrum Bookings is for clinics, studios, salons, consultants and any team that s
 - **One notice per change.** Every guest-visible change becomes exactly one notice, claimed in the same transaction that sends it, so nothing is sent twice. A booking made and moved before the next run is announced once, and one cancelled before then is never announced.
 - **Guest emails**: request received, deposit due (with the link to pay it), confirmed, waitlisted, moved, cancelled, released, deposit refunded, and reminders. Each carries a fresh self-service link. With the Mail app it also carries a calendar invitation (a request for confirmations and moves, a cancel for cancellations); without it the email has an Add to calendar link.
 - **Every message is a template.** All seventeen (nine to guests, eight to staff) are message templates an administrator edits, resets and translates. A guest is written to in the language they used on the booking page when the template has it, else the workspace's.
-- **Reminders** before confirmed bookings, at each offset set (for example a day and an hour). A reminder already due when the booking was made or moved is skipped. With Remind Staff Too (Booking Settings, off until switched on) the booked staff member is reminded in the app at the same times, once for an appointment and once for a whole class session, including when they made the booking themselves.
+- **Reminders** before confirmed bookings, at each offset set (for example a day and an hour). A guest who gave a phone number gets each reminder by text too, through the workspace's text channel (the Telecom app's simulator, or a provider the workspace connected; consent, opt-outs, quiet hours and limits are the platform's), once per reminder like the email. A reminder already due when the booking was made or moved is skipped. With Remind Staff Too (Booking Settings, off until switched on) the booked staff member is reminded in the app at the same times, once for an appointment and once for a whole class session, including when they made the booking themselves.
 - **Staff notices** in the app: new booking, one to confirm, moved, cancelled, a waitlist seat filled, an outside-calendar clash. A person is not told of their own changes.
 - **Without the Mail app** guests are emailed through the server's own mailer in the same words; only the attached invitation needs the Mail app. A workspace with no mailer at all hands out the Guest Self-Service Link.
 - **Video meetings.** A Video service with no link of its own gets a meeting for each booking in Ferrum Comms once confirmed, hosted by the booked staff member. The guest's join link needs no account and is in the booking, confirmation, reminders and calendar entry. Moving a booking moves its meeting. Cancelling ends it. A meeting that cannot be made never stops a booking.
@@ -250,7 +250,7 @@ Everything Bookings adds is ordinary Ferrum metadata and Rust. Its records get l
 | **Booking Staff** | Someone guests book | Display name, email, IANA time zone, working hours, working calendar, outside calendar address, bio |
 | **Staff Time Off** | Time a person cannot be booked | Staff, from, to, reason, conflicting bookings |
 | **Booking Resource** | A room or equipment | Type, capacity, working calendar, active |
-| **Booking Settings** | One per workspace | Public page, manual confirmation, notice, advance, interval, windows, reminders, addresses, business calendar |
+| **Booking Settings** | One per workspace | Public page, manual confirmation, notice, advance, interval, windows, reminders, addresses, business calendar, brand; Allow Embedding names the sites that may show the page |
 | **Working Hours, Service Staff, Service Resource, Intake Question, Intake Answer, Booking Reminder** | Rows inside the records above | Weekday and times, who (with a priority and a weight), which room, question and type, answer, minutes before |
 
 Deposits add fields to Booking Service, Booking Settings and Booking (deposit percent, refund hours, hold minutes, kept percent, payment method, deposit, payment request, refund).
@@ -303,12 +303,12 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Pay a deposit when booking | 🟡⁶ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Packages, memberships, gift cards | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ |
 | Email reminders and invitations | 🟡⁷ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| SMS reminders | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SMS reminders | ✅¹¹ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Editable message wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Booking written to Google or Outlook, two ways | 🟡⁸ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | A video meeting made per booking | 🟡⁹ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Embed on your own website | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Your logo and colours on the page | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Embed on your own website | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Your logo and colours on the page | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Front-desk schedule with drag to move | ✅ | ❌ | ✅ | 🟡 | ✅ | ❌ |
 | Mark who came, no-show rates | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | Staff utilization report | ✅ | ✅ | ✅ | 🟡 | ✅ | 🟡 |
@@ -316,7 +316,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Zapier and Make connectors | ❌ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | API and webhooks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Bookings reach a calendar by a signed feed, and busy times are read from an iCalendar address every 15 minutes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet.</sub>
+<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Bookings reach a calendar by a signed feed, and busy times are read from an iCalendar address every 15 minutes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet. ¹¹ Reminders only, through the workspace's text channel (the Telecom app or a connected provider); confirmations and changes go by email.</sub>
 
 ### 🏆 Where Bookings stands out
 
@@ -329,8 +329,8 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 ### 🚧 Where the leaders are still ahead
 
-- 📣 **Messages.** SMS and WhatsApp. Ferrum sends emails from message templates a workspace edits and translates, and in-app notices.
-- 🌐 **The website.** Embed snippets, logo and colours, and a returning-client area.
+- 📣 **Messages.** WhatsApp, and confirmations by text. Ferrum sends emails from message templates a workspace edits and translates, in-app notices, and reminders by text.
+- 🌐 **The website.** A cover image and staff photos on the page, and a popup or floating button to embed.
 - 📆 **Calendar sync.** Writing each booking into a Google or Outlook calendar and checking several outside calendars.
 - 👥 **Team scheduling.** Collective bookings, several people at one booking (Calendly, Cal.com).
 - 🎟️ **Stored value.** Packages, memberships, gift cards, tips and promo codes (Acuity, SimplyBook.me).
@@ -344,6 +344,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 ### ✅ Recently shipped
 
+- [x] **0.17.0:** customers signed in to the portal see and cancel their own bookings, the booking page wears the workspace's brand and other sites the workspace allows may show it, reminders go by text too, ERP finds a staff booking's customer through its operation, and every operation says what an agent's call of it is.
 - [x] **0.16.4:** every action a person sees has a contract (effect, result, what done means) and declares its parameters, so agents and outside callers use them through the gate as people do.
 - [x] **0.16.3:** locations on the booking page (where first, then that location's services, people and times) and on the schedule (a Location filter; new bookings and sessions ask where only when they must).
 - [x] **0.16.2:** a booking from the public page gets a customer of its own, never an existing one found by the address the guest typed.
@@ -372,13 +373,17 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 **Messages**
 - [ ] Editable wording per event and per service, with the logo, and a switch to turn a message off. Today the text is fixed in code.
-- [ ] SMS and WhatsApp reminders and confirmations, through the workspace's own gateway.
+- [x] Reminders by text, through the workspace's text channel.
+- [ ] WhatsApp reminders, and confirmations by text.
 - [ ] Several reminders per booking with their own audience, follow-ups and review requests.
 - [ ] Staff told by email or push, not only in the app.
 
 **Booking page**
-- [ ] An embed snippet (inline, popup, floating button).
-- [ ] Logo, colours, cover image and staff photos on the page.
+- [x] Other sites the workspace allows show the booking page in a frame (Allow Embedding in Booking Settings).
+- [ ] A popup or floating button to embed.
+- [x] The workspace's brand (logo, colours, typeface, footer) on the booking page, the one Booking Settings name or the one its address gives.
+- [x] Customers signed in to the portal see their own bookings and cancel them within the guest window (role Booking Guest, held by every customer).
+- [ ] Cover image and staff photos on the page.
 - [ ] A returning-client area: my bookings, rebook, saved details.
 - [ ] A bot check beyond the hidden field and the rate limit.
 

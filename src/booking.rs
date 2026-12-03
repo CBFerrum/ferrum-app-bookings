@@ -15,6 +15,7 @@ use chrono::{Duration, Utc};
 use ferrum_domain::flow::create_for_user;
 use ferrum_domain::flow::created;
 use ferrum_domain::util::{b, company, d, elevated, id, money, s, sys};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::{Action, Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, Tx};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -546,27 +547,46 @@ pub(crate) async fn invoice(hc: &mut HookCtx<'_>, booking: &Doc) -> Result<Value
 /// on the public page gets a customer of its own, made now with the name, email and phone typed
 /// there: a typed address proves nothing, so it never finds an existing customer (whose history and
 /// account a stranger would otherwise reach). A booking staff make finds the one ERP finds for a
-/// person by the email (else the phone's digits) or makes, as the system
-/// (`ferrum_app_erp::portal::customer_for`, which also holds its lock on the address to the end of
-/// the transaction). `None` without a guest name, or with neither an email nor a phone number of 6
-/// to 20 digits: there is nothing to know the guest by.
+/// person by the email (else the phone's digits) or makes: ERP's operation
+/// `selling.company.customer_for` on the booking's company (else the settings', else the first), asked as Bookings
+/// through the gate in this transaction, once per booking (ERP holds its lock on the address to the
+/// end of it). In a workspace with no company at all, the guest gets a customer of their own, as on
+/// the public page. `None` without a guest name, or with neither an email nor a phone number of 6 to 20 digits:
+/// there is nothing to know the guest by.
 pub(crate) async fn client_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) -> Result<Option<Uuid>> {
     let (email, phone) = (s(doc, "guest_email").filter(|e| !e.trim().is_empty()), s(doc, "guest_phone"));
     let digits = phone.map_or(0, |p| p.chars().filter(char::is_ascii_digit).count());
     let (Some(name), true) = (s(doc, "guest_name"), email.is_some() || (6..=20).contains(&digits)) else {
         return Ok(None);
     };
-    if s(doc, "source") == Some("Public") {
-        let c = obj(json!({
-            "customer_name": name,
-            "customer_type": "Individual",
-            "email": email.map(|e| e.trim().to_lowercase()),
-            "phone": phone.map(str::trim).filter(|p| !p.is_empty()),
-        }));
-        return Ok(Some(doc_id(&k.insert_tx(&sys(ctx), tx, "Customer", c).await?)?));
+    // ERP's operation is carried by a company record; which one does not change whom it finds (customers are the
+    // workspace's), so without one named, the workspace's first.
+    let company = match id(doc, "company").or(settings::load(tx, ctx.tenant).await?.company) {
+        Some(c) => Some(c),
+        None => {
+            sqlx::query_scalar("select id from e_company where tenant_id = $1 order by created_at, id limit 1")
+                .bind(ctx.tenant)
+                .fetch_optional(&mut **tx)
+                .await?
+        }
+    };
+    if let (false, Some(company), Some(booking)) = (s(doc, "source") == Some("Public"), company, id(doc, "id")) {
+        let call = Invocation::new(CUSTOMER_FOR, json!({"id": company, "params": {"name": name, "email": email, "phone": phone}}))
+            .key(format!("bookings:customer:{booking}"));
+        let answer = k.call_tx(&crate::keys::handle(k)?, &sys(ctx), tx, &call).await?.result;
+        return Ok(Some(answer["customer"].as_str().and_then(|c| c.parse().ok()).ok_or_else(|| Error::internal("ERP's customer_for answered no customer"))?));
     }
-    Ok(Some(ferrum_app_erp::portal::customer_for(k, &sys(ctx), tx, name, email, phone).await?.0))
+    let c = obj(json!({
+        "customer_name": name,
+        "customer_type": "Individual",
+        "email": email.map(|e| e.trim().to_lowercase()),
+        "phone": phone.map(str::trim).filter(|p| !p.is_empty()),
+    }));
+    Ok(Some(doc_id(&k.insert_tx(&sys(ctx), tx, "Customer", c).await?)?))
 }
+
+/// ERP's operation that finds or makes a person's customer, declared in the package's `uses`.
+pub(crate) const CUSTOMER_FOR: &str = "selling.company.customer_for";
 
 /// `guest_link`: a fresh self-service link to hand to the guest (when no email goes out).
 async fn guest_link(hc: &mut HookCtx<'_>, booking: &Doc) -> Result<Value> {
@@ -633,7 +653,9 @@ impl DocHook for BookingHook {
         let out = match name {
             "confirm" => confirm(hc.kernel, &engine, hc.tx, doc).await?,
             "reschedule" => reschedule(hc.kernel, &engine, hc.tx, doc, &parse_move(params)?, false).await?,
-            "cancel_booking" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), false, false).await?,
+            // A caller from outside the workspace (a customer through their portal role, S4-B1) is held to the guest
+            // window the booking page gives, as a guest's link is.
+            "cancel_booking" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), hc.ctx.outside, false).await?,
             "cancel_by_business" => cancel(hc.kernel, &engine, hc.tx, doc, params.get("reason").and_then(Value::as_str), false, true).await?,
             "complete" => finish(hc.kernel, &engine, hc.tx, doc, "Completed").await?,
             "keep_despite_clash" => keep_despite_clash(hc.kernel, &engine, hc.tx, doc).await?,

@@ -132,7 +132,17 @@ async fn services(k: &Kernel, ctx: &Ctx) -> Result<Value> {
     let staff = calendar::staff(&mut tx, ctx.tenant, &ids).await?;
     let code = currency(&mut tx, ctx.tenant, st.company).await?;
     let places = calendar::locations(&mut tx, ctx.tenant).await?;
+    // The brand the settings name (S4's Brand); without one the page wears the one its address gives.
+    let (brand, workspace): (Option<Uuid>, String) =
+        sqlx::query_as("select (select brand from e_booking_settings where tenant_id = t.id limit 1), t.slug from tenant t where t.id = $1")
+            .bind(ctx.tenant)
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
+    let brand = match brand {
+        Some(b) => k.brand_by_id(ctx.tenant, b).await?.map(|b| b.boot(&workspace)),
+        None => None,
+    };
     let list: Vec<Value> = all
         .iter()
         .filter_map(|svc| {
@@ -165,7 +175,7 @@ async fn services(k: &Kernel, ctx: &Ctx) -> Result<Value> {
         .collect();
     let locations: Vec<Value> =
         places.iter().map(|l| json!({"id": l.id, "name": l.name, "address": l.address, "time_zone": l.zone.map(|z| z.name().to_string())})).collect();
-    Ok(json!({"time_zone": ctx.schema.timezone, "currency": code, "locations": locations, "services": list}))
+    Ok(json!({"time_zone": ctx.schema.timezone, "currency": code, "locations": locations, "services": list, "brand": brand}))
 }
 
 /// How many in a row a guest may book `svc` from the page: a free service its business lets them

@@ -203,32 +203,32 @@ function Booker({ tenant }: { tenant: string }) {
     setSp(next, { replace });
   };
 
-  if (cat.error) return <Frame><Closed error={cat.error} what="page" onRetry={() => void cat.refetch()} /></Frame>;
+  if (cat.error) return <Frame brand={catalog?.brand}><Closed error={cat.error} what="page" onRetry={() => void cat.refetch()} /></Frame>;
   if (!catalog) return <Frame><Loading label={t("Loading what you can book")} /></Frame>;
   if (!catalog.services.length) {
     return (
-      <Frame>
+      <Frame brand={catalog?.brand}>
         <Nothing title={t("Nothing to book yet")}>{t("There are no appointments open for booking at the moment. Please check back soon.")}</Nothing>
       </Frame>
     );
   }
   if (step(catalog, loc, service) === "where") {
     return (
-      <Frame>
+      <Frame brand={catalog?.brand}>
         <PlaceList places={catalog.locations ?? []} />
       </Frame>
     );
   }
   if (!service) {
     return (
-      <Frame>
+      <Frame brand={catalog?.brand}>
         <ServiceList catalog={catalog} services={offered} place={place} />
       </Frame>
     );
   }
 
   return (
-    <Frame wide>
+    <Frame wide brand={catalog?.brand}>
       <div className="gb-booker" data-step={at ? "details" : "times"}>
         <aside className="gb-panel" aria-label={t("About this booking")}>
           {offered.length > 1 && (

@@ -149,8 +149,13 @@ mod tests {
     fn packages_are_valid() {
         let mut all = ferrum_domain::packages().expect("platform packages");
         all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-        // Booking Deposits are on Commerce's payment requests (its Finance connector is left out here).
-        all.extend(ferrum_app_commerce::packages().expect("Commerce's packages").into_iter().filter(|p| p.name() != "commerce_subscriptions"));
+        // Booking Deposits are on Commerce's payment requests (its Finance and Telecom connectors are left out here).
+        all.extend(
+            ferrum_app_commerce::packages()
+                .expect("Commerce's packages")
+                .into_iter()
+                .filter(|p| !["commerce_subscriptions", "commerce_telecom"].contains(&p.name())),
+        );
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "commerce".into(), payments::PACKAGE.into()], &[], 1)
@@ -161,6 +166,9 @@ mod tests {
             catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(uses, [(payments::REQUEST_PAYMENT, "^0.6"), (payments::REFUND, "^0.6"), (payments::CANCEL, "^0.6")]);
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
+        // What it asks of ERP, too.
+        let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
+        assert_eq!(own, [(crate::booking::CUSTOMER_FOR, "^0.2")]);
         let schema = ferrum_meta::effective::build(&catalog, &["bookings".to_string()], &[], 1).unwrap_or_else(|e| panic!("{e}"));
         assert!(schema.warnings.is_empty(), "{:?}", schema.warnings);
         assert!(schema.entity("BookingSettings").is_some_and(|e| e.secret_fields().count() == 1));
@@ -172,6 +180,9 @@ mod tests {
             assert!(booking.def.actions.iter().any(|a| a.name == action), "{action}");
         }
         assert!(schema.roles.iter().any(|r| r.name == "Bookings Manager") && schema.roles.iter().any(|r| r.name == "Bookings User"));
+        // Every customer of the portal holds Booking Guest (S4-B1); the settings let other sites show the page.
+        assert!(schema.roles.iter().any(|r| r.name == "Booking Guest" && r.portal && r.portal_default));
+        assert!(schema.entity("BookingSettings").is_some_and(|e| e.def.actions.iter().any(|a| a.name == "allow_embedding") && e.field("brand").is_some()));
         assert!(super::MANIFEST.contains("packages: [bookings]"));
     }
 

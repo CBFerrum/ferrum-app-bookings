@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.17.0
+
+Needs a platform with AG-4 (agents' calls classified) and ERP's `selling.company.customer_for` (Selling 0.2). The
+package `bookings` is 0.1.1: Booking Settings gains `brand` (a link to Brand) and the action Allow Embedding; a new
+portal role, Booking Guest. Interface: the guest pages.
+
+- **Customers see their own bookings.** Every customer of the portal holds Booking Guest without being given it: the
+  bookings made with their own proven address, to read (without the staff's side of them: staff, rooms, notes,
+  invoices) and to cancel. A customer's cancellation keeps to the guest window, as the guest's link does; staff
+  cancel at any time.
+- **The workspace's brand on the booking page, and on other sites.** The page wears the brand Booking Settings name
+  (else the one its address gives) in the kit's public frame: logo, colours, typeface, footer and links. Allow
+  Embedding (Booking Settings) names the sites that may show the page in a frame, at most ten.
+- **Reminders by text.** A guest who gave a phone number gets each reminder by text as well as by email, through the
+  workspace's text channel (the Telecom app's simulator, or a provider the workspace connected), once per reminder.
+- **ERP finds a staff booking's customer through its operation.** `selling.company.customer_for` is declared in
+  `uses` and asked through the gate; ERP's crate is no longer a dependency of the app. In a workspace with no company
+  at all, a staff booking's guest gets a customer of their own, as a public booking's always does.
+- **What an agent's call is.** Every entity and visible action declares its agent block (AG-4): confirming,
+  keeping a clash, cancelling a class session or a booking as the business, and Allow Embedding are a person's
+  decisions; cancellations and resetting feed links are destructive; Bookings' own tables hold no money.
+
 ## 0.16.4
 
 Needs the same platform as 0.16.3. No database change.
