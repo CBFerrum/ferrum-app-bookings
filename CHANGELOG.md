@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.18.0
+
+Needs Comms 0.15.0 (package `comms`: meetings of another app's record, calendars for another app), Forms (package
+`forms` 0.2.3), ERP with stored value paid by a customer's own account (accounting 0.4.4, selling 0.2.5) and, for
+memberships, Finance 0.14.0 (package `finance` 0.3.0), and a platform that takes `agent.money: true` on an action
+(N12). Package `bookings` 0.2.0: Booking gains `paid_from`, `paid_units`, `paid_entry`, `paid_back` and the actions
+Packages That Can Pay It, Pay From a Package and Pay With a Gift Card; Booking Settings gains Gift Cards; Booking
+Staff loses its outside calendar address. Three connectors ship with the app: Bookings with Mail and Calendar
+(`bookings_comms` 0.1.0), Bookings and Forms (`bookings_forms` 0.1.0), Booking Memberships (`bookings_memberships`
+0.1.0). Bookings no longer compiles against Comms. Interface: the guest's booking page (`ui/dist` rebuilt in the build
+phase).
+
+- **Video meetings and guest mail through Comms' operations.** A video booking's meeting is opened in the booking's own
+  transaction once its status is final (a booking waiting for its deposit has none), moved with it, and ended when it is
+  cancelled, the room closed by Comms after the commit; a guest's mail is a Comms mail with its calendar invitation,
+  one per notice.
+- **Bookings in the staff member's calendar.** A confirmed booking is an event in its staff member's calendar in the
+  Mail, Chat and Calendar app, moved and cancelled with it; what makes them busy there (their own events, a
+  subscription, a calendar kept in step with Google or Microsoft) hides slots and marks clashes, read every quarter of
+  an hour and at once when it changes. The outside calendar address on a staff record is gone.
+- **Every guest notice by text.** Requested, confirmed, waitlisted, moved, cancelled, deposit due, released and
+  refunded go by text too when the guest gave a number, once per notice.
+- **A feedback survey after a visit.** With Forms, a guest whose booking is completed is asked once by the survey
+  Booking Settings (or the service) name, and the score is kept on the booking.
+- **Packages, gift cards and memberships.** A client pays a booking from the package or account they hold in ERP
+  (signed in, when booking or afterwards on the booking's page), and anyone pays with a gift card, in part when it
+  holds less; a package's unit goes back when the booking is cancelled in time, or by the business, once. With
+  Finance, a service may be for members only, and members may pay a member price.
+- **Cancelling is classed as money for agents.** Cancel Booking and Cancel This and Later move a deposit or a package,
+  so an agent always needs a person for them; We Cancel It and Cancel Session stay a person's decision.
+
 ## 0.17.0
 
 Needs a platform with AG-4 (agents' calls classified) and ERP's `selling.company.customer_for` (Selling 0.2). The

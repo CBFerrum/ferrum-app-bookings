@@ -159,6 +159,15 @@ deleted (cancel them). `source` is `Internal` or `Public`.
 | `mark_no_show` | Pending, Confirmed, once started | → `No Show` |
 | `make_sales_invoice` | Confirmed, Completed, No Show | → `{entity: "SalesInvoice", id, number}`: a draft invoice of the booking's company in its currency, one line `item × seats` at the booked `rate`, no discount (the company's default sales taxes apply). A guest without a customer becomes one: a booking from the public page a customer of its own, made from what the guest typed (never one found by that address); a staff booking's guest as ERP finds a person's (`portal::customer_for`: an enabled customer with the guest's email, else phone digits, that no web shop's guest checkout made, else a new individual). Refused while a draft or submitted invoice exists; a deleted draft (the link clears) or a cancelled invoice allows a new one. Needs Sales Invoice create permission |
 | `guest_link` | not Cancelled | → `{token, url, api, expires_at, note}`: a fresh self-service link to hand to the guest (the fallback without the Mail app) |
+| `package_options` (hidden) | Pending, Confirmed, not paid from a package | → `{accounts: [{account, kind_name, shown, can_pay, unit_name, expires_on}]}`: the booking is invoiced (submitted) and ERP lists the accounts its customer holds that can pay it now (`selling.sales_invoice.stored_value_options`, asked with the caller's context, so a customer sees only their own); nothing is paid |
+| `pay_from_package` | Pending, Confirmed, not paid from a package | `{account}` → `{payment, amount, units, balance}`: ERP pays the invoice from that account (`accounting.stored_value_account.redeem_held`, key `package:{booking}`); `paid_from`, `paid_units` set; refused (409) once paid from a package, and while a deposit payment is open or taken |
+| `pay_with_gift_card` | Pending, Confirmed | `{code, pin?}` (secret: never logged or stored) → `{payment, amount, balance, still_owed}`: a card of Booking Settings' Gift Cards kind pays what the invoice owes, up to its balance (`accounting.stored_value_kind.prove` then `.redeem`, key `card:{booking}`) |
+
+Cancelling a booking paid from a package gives it back once (`paid_back`): when the business cancels, or the guest
+cancels before the cancellation window, the invoice is credited and the units (or money) go back onto the account
+(`accounting.stored_value_account.refund_held`, key `package-back:{booking}`); later, the package keeps it spent.
+A signed-in customer of the portal books as ERP's customer for the address they signed in with
+(`selling.company.customers_of`).
 
 ### Class Session actions — `POST /api/v1/BookingSession/{id}/actions/{action}`
 
@@ -198,11 +207,14 @@ answer the same 404. `POST`s are limited to 30 per 10 minutes per address and wo
 |---|---|---|
 | `GET /services` | — | `{time_zone, currency, locations: [{id, name, address, time_zone}], services: [{id, name, description, duration_minutes, seats, price, location_type, location (in person only), locations: [ids it is offered at], staff: [{id, name, bio, location}], questions: [{question, type, options, required}]}]}` — active services with active staff; `locations` are the active ones (empty when the workspace has none) |
 | `GET /slots` | `service` (required), `from`, `to` (dates in the zone; default the next 7 days, at most 62), `time_zone` (IANA; default the workspace's), `staff`, `seats`, `location` (resolved as "Locations" below; 422 on `location` when it must be chosen or is not offered), `waitlist` (1: list full classes too, marked `full: true` with `seats_left` what is free, so a page can offer their waitlist) | `{service: {id, name, duration_minutes, seats}, time_zone, from, to, days: [{date, slots: [{start, end, time ("HH:MM" in the zone), seats_left, staff: [{id, name}]}]}]}`. 404 for an unknown or inactive service; 422 for bad parameters |
-| `POST /book` | `{service, start_time, staff? (id or "any"), location?, seats?, name, email, phone?, time_zone?, language?, notes?, answers? ({question: answer} or [{question, answer}]), waitlist?, website}` | `201 {booking: View, token}`. `website` is a honeypot: when filled the answer is `201 {"status": "received"}` and nothing is booked. Answers are checked against the questions (required ones present, numbers, Yes/No, one of the choices, nothing unknown). 422 with field errors, 409 when taken, 404 unknown service |
+| `POST /book` | `{service, start_time, staff? (id or "any"), location?, seats?, name, email, phone?, time_zone?, language?, notes?, answers? ({question: answer} or [{question, answer}]), waitlist?, pay_with? ({account} signed in, or {gift_card: {code, pin?}}), website}` | `201 {booking: View, token}`. With `pay_with` the booking is paid at once as the actions below do, and their refusal refuses the booking; a package without a signed-in customer is 403, either on a service that takes a deposit 422. `website` is a honeypot: when filled the answer is `201 {"status": "received"}` and nothing is booked. Answers are checked against the questions (required ones present, numbers, Yes/No, one of the choices, nothing unknown). 422 with field errors, 409 when taken, 404 unknown service |
 | `GET /manage/{token}` | — | `{booking: View}` |
 | `GET /manage/{token}/slots` | `from`, `to`, `time_zone`, `staff` | Like `/slots` for the booking's service, seats and location; its own time does not block |
 | `POST /manage/{token}/reschedule` | `{start_time, staff?, seats?}` | `{booking: View}`; guest rules (grid, notice, advance) and the reschedule window; 409 when taken |
 | `POST /manage/{token}/cancel` | `{reason?}` | `{booking: View}`; the cancellation window applies (not to waitlist places) |
+| `GET /manage/{token}/packages` | — (signed in as a customer of the portal, else 403) | `{paid: {accounts}, booking: View}`: as `package_options` |
+| `POST /manage/{token}/pay_from_package` | `{account}` (signed in, else 403) | `{paid, booking: View}`: as `pay_from_package` |
+| `POST /manage/{token}/pay_with_gift_card` | `{code, pin?}` | `{paid, booking: View}`: as `pay_with_gift_card` |
 | `GET /manage/{token}/booking.ics` | — | `text/calendar` (METHOD:PUBLISH), as an attachment |
 | `GET /feeds/{staff}.ics` | `v`, `exp`, `sig` (from `calendar_feed`) | `text/calendar`: the staff member's bookings from 30 days ago to a year ahead, a class session as one event with its guests; 404 when the link is wrong, rotated or expired. Works with the public page off |
 
@@ -210,7 +222,8 @@ answer the same 404. `POST`s are limited to 30 per 10 minutes per address and wo
 time_zone, when ("Mon 2 Nov 2026, 10:00 (Asia/Kolkata)"), until ("11:00"), seats,
 location_type, location (null when cancelled), place ({id, name, address} of its location, or null), guest: {name, email, phone}, answers: [{question,
 answer}], amount, cancellation_reason, waitlist_position (Waitlisted only), can_cancel,
-cancel_until, can_reschedule, reschedule_until, links: {manage, ics}, deposit}`.
+cancel_until, can_reschedule, reschedule_until, links: {manage, ics}, deposit, paid_from (bool), paid_units, gift_cards (the business takes them),
+signed_in (the request is a signed-in customer's)}`.
 
 `deposit` is `null` without Booking Deposits or for a booking with no deposit request, else `{amount, currency,
 status (the payment request's: Initiated, Paid, Failed, Cancelled or Expired), payment_url, kept, pay_by}`.

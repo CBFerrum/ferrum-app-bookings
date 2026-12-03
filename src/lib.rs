@@ -220,6 +220,12 @@ mod tests {
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
         assert!(super::FORMS_CONNECTOR_MANIFEST.contains("packages: [bookings_forms]"));
+        assert!(super::MEMBERSHIPS_MANIFEST.contains("packages: [bookings_memberships]"));
+        let one = |package: &str| -> Vec<(String, String)> {
+            catalog.package(package).unwrap().manifest.uses.iter().map(|u| (u.capability.clone(), u.version.clone())).collect()
+        };
+        assert_eq!(one(crate::feedback::PACKAGE), [(crate::feedback::SEND.to_string(), "^0.2".to_string())]);
+        assert_eq!(one(crate::memberships::PACKAGE), [(crate::memberships::HOLDS.to_string(), "^0.3".to_string())]);
         let comms: Vec<&str> = catalog.package(crate::video::PACKAGE).unwrap().manifest.uses.iter().map(|u| u.capability.as_str()).collect();
         assert_eq!(
             comms,
@@ -256,7 +262,20 @@ mod tests {
         assert_eq!(booking.table, "e_booking");
         assert_eq!(schema.entity("BookingSession").expect("BookingSession").table, "e_booking_session");
         assert!(schema.entity("BookingService").is_some_and(|e| e.field("sessions_only").is_some()));
-        for action in ["repeat", "cancel_series", "confirm", "reschedule", "cancel_booking", "complete", "mark_no_show", "make_sales_invoice", "guest_link"] {
+        for action in [
+            "repeat",
+            "cancel_series",
+            "confirm",
+            "reschedule",
+            "cancel_booking",
+            "complete",
+            "mark_no_show",
+            "make_sales_invoice",
+            "guest_link",
+            "package_options",
+            "pay_from_package",
+            "pay_with_gift_card",
+        ] {
             assert!(booking.def.actions.iter().any(|a| a.name == action), "{action}");
         }
         assert!(schema.roles.iter().any(|r| r.name == "Bookings Manager") && schema.roles.iter().any(|r| r.name == "Bookings User"));

@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.17.0-0e7490?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.18.0-0e7490?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -37,11 +37,11 @@ Ferrum Bookings is for clinics, studios, salons, consultants and any team that s
 
 | | |
 |---|---|
-| **Version** | 0.17.0 (Booking Deposits connector 0.3.0) |
+| **Version** | 0.18.0 (connectors: Booking Deposits 0.4.0, Bookings with Mail and Calendar 0.1.0, Bookings and Forms 0.1.0, Booking Memberships 0.1.0) |
 | **Kind** | Its own interface at `/bookings/` for the team, and a public booking page at `/bookings/book/{workspace}`. Records open in the platform's records screens |
-| **What it adds** | 15 entities (8 you work with, 7 that sit inside them), 2 roles, 3 reports, 1 menu module, 2 packages (`bookings`, `bookings_payments`), 1 payments connector, 2 SQL files |
+| **What it adds** | 15 entities (8 you work with, 7 that sit inside them), 2 roles, 3 reports, 1 menu module, 5 packages (`bookings`, `bookings_payments`, `bookings_comms`, `bookings_forms`, `bookings_memberships`), 4 connectors (Payments, Mail Chat and Calendar, Forms, Finance), 2 SQL files |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5` and [ERP](https://github.com/CBFerrum/ferrum-app-erp) `>=0.1` (installing Bookings installs ERP) |
-| **Works with** | Mail, Chat and Calendar (Comms) for emails, calendar invitations and video meetings, Commerce for deposits, ERP for customers, items and invoices, platform working calendars for holidays |
+| **Works with** | Mail, Chat and Calendar (Comms) for guest mail with its invitation, video meetings and staff calendars, Payments for deposits, Forms for feedback surveys, ERP for customers, items, invoices, packages and gift cards, Finance for memberships, platform working calendars for holidays |
 | **Languages** | English, Arabic, Hindi (about 380 interface words each, and 250 names each) |
 | **Tests** | 76 Rust tests, 105 interface tests |
 | **Licence** | AGPL-3.0-only |
@@ -301,11 +301,11 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Guest cancels or moves from a link | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Guest books a series | 🟡⁵ | ❌ | ✅ | 🟡 | ✅ | ✅ |
 | Pay a deposit when booking | 🟡⁶ | ✅ | ✅ | 🟡 | ✅ | ✅ |
-| Packages, memberships, gift cards | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ |
+| Packages, memberships, gift cards | ✅¹² | ❌ | ✅ | ❌ | ✅ | ❌ |
 | Email reminders and invitations | 🟡⁷ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | SMS reminders | ✅¹¹ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Editable message wording | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Booking written to Google or Outlook, two ways | 🟡⁸ | ✅ | ✅ | 🟡 | ✅ | ✅ |
+| Booking written to Google or Outlook, two ways | ✅⁸ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | A video meeting made per booking | 🟡⁹ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Embed on your own website | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Your logo and colours on the page | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -316,7 +316,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 | Zapier and Make connectors | ❌ | ✅ | ✅ | 🟡 | ✅ | ✅ |
 | API and webhooks | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Bookings reach a calendar by a signed feed, and busy times are read from an iCalendar address every 15 minutes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet. ¹¹ Through the workspace's text channel (the Telecom app or a connected provider): every guest notice, when the guest gave a number.</sub>
+<sub>¹ Cal.com has an open core with commercial enterprise features. ² Included in some Microsoft 365 plans. ³ Through integrations or exports, not one data set. ⁴ Sessions are scheduled ahead as records with their own seats, teacher and room, shown on the schedule booked or not, and cancelled, moved and repeated as one thing; no substitute teacher is recorded beside the teacher. ⁵ Free services only. A paid series is booked one at a time. ⁶ Needs Commerce and a payment gateway plugin; refunds are approved by a person. ⁷ Needs the Mail app. ⁸ Through the staff member's calendars in the Mail, Chat and Calendar app (its own, a subscription, or one it keeps in step with Google or Microsoft): each booking is written there, and what makes the person busy there hides slots and marks clashes. ⁹ Meetings are made in Ferrum Comms, not Zoom, Meet or Teams. ¹⁰ A person works at one location or at all of them; working hours that differ by location for one person are not there yet. ¹¹ Through the workspace's text channel (the Telecom app or a connected provider): every guest notice, when the guest gave a number. ¹² From what a client holds in ERP (a package of sessions or an account) and with gift cards; members-only services and a member price with Finance. A package or gift card is used on the booking's page right after booking (the API takes it when booking); tips and promo codes are not there.</sub>
 
 ### 🏆 Where Bookings stands out
 
@@ -325,15 +325,15 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 - 🏠 Self-hosted, open source and free of per-person fees, with an open record API and MCP.
 - 🕒 DST-correct availability across staff zones, with buffers, calendars, time off and outside calendars.
 - 🔔 Exactly-once notices and invoices, and unpaid deposits that release their time.
+- ⭐ A feedback survey (Forms) after a completed visit, its score kept on the booking.
 - 🌍 Arabic and Hindi with right-to-left pages.
 
 ### 🚧 Where the leaders are still ahead
 
 - 📣 **Messages.** WhatsApp, and confirmations by text. Ferrum sends emails from message templates a workspace edits and translates, in-app notices, and reminders by text.
 - 🌐 **The website.** A cover image and staff photos on the page, and a popup or floating button to embed.
-- 📆 **Calendar sync.** Writing each booking into a Google or Outlook calendar and checking several outside calendars.
 - 👥 **Team scheduling.** Collective bookings, several people at one booking (Calendly, Cal.com).
-- 🎟️ **Stored value.** Packages, memberships, gift cards, tips and promo codes (Acuity, SimplyBook.me).
+- 🎟️ **Stored value.** Tips and promo codes, and a package or gift card chosen on the booking page before confirming (Acuity, SimplyBook.me).
 - 🏢 **Locations.** Working hours that differ by location for a person who works at several, and reports by location.
 - 🔗 **Ready-made connectors** such as Zapier and Make, and booking by search engines and maps.
 
@@ -344,6 +344,7 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 
 ### ✅ Recently shipped
 
+- [x] **0.18.0:** clients pay bookings from their package or with a gift card and get a unit back when they cancel in time, services for members, a feedback survey after a visit, bookings in the staff member's calendar in the Mail, Chat and Calendar app, video meetings and guest mail through Comms' operations, and every guest notice by text.
 - [x] **0.17.0:** customers signed in to the portal see and cancel their own bookings, the booking page wears the workspace's brand and other sites the workspace allows may show it, reminders go by text too, ERP finds a staff booking's customer through its operation, and every operation says what an agent's call of it is.
 - [x] **0.16.4:** every action a person sees has a contract (effect, result, what done means) and declares its parameters, so agents and outside callers use them through the gate as people do.
 - [x] **0.16.3:** locations on the booking page (where first, then that location's services, people and times) and on the schedule (a Location filter; new bookings and sessions ask where only when they must).
@@ -388,12 +389,11 @@ Leaders: Calendly, Acuity Scheduling, Microsoft Bookings, SimplyBook.me and Cal.
 - [ ] A bot check beyond the hidden field and the rate limit.
 
 **Calendars**
-- [ ] Write each booking to the staff member's Google or Outlook calendar and keep it up to date.
-- [ ] Check more than one outside calendar for a person.
+- [x] Each booking written to the staff member's calendar in the Mail, Chat and Calendar app (kept in step with Google or Microsoft there), and every calendar of theirs that counts read for busy times.
 
 **Payments**
 - [ ] Fixed-amount deposits, pay later per service, and a cancellation policy the guest accepts.
-- [ ] Packages, credits, memberships and gift cards.
+- [x] Packages, credits, memberships and gift cards.
 - [ ] An invoice made automatically on completion.
 
 **Scheduling**
