@@ -2,7 +2,7 @@
 // guest can ask for without signing in. The server holds every rule; these only carry the question.
 
 import { api } from "@ferrum/client";
-import type { Catalog, GuestBooking, Slots } from "./booking";
+import type { Catalog, GuestBooking, PackageOption, Slots } from "./booking";
 
 const base = (tenant: string) => `/api/site/${encodeURIComponent(tenant)}/bookings`;
 
@@ -43,3 +43,18 @@ export const move = (tenant: string, token: string, start: string, staff?: strin
 
 /** The booking as a calendar file. */
 export const calendarFile = (tenant: string, token: string) => `${base(tenant)}/manage/${encodeURIComponent(token)}/booking.ics`;
+
+/** The packages the signed-in client holds that can pay this booking now (none paid). */
+export const packageOptions = (tenant: string, token: string, signal?: AbortSignal) =>
+  api.get<{ paid: { accounts: PackageOption[] }; booking: GuestBooking }>(`${base(tenant)}/manage/${encodeURIComponent(token)}/packages`, undefined, signal);
+
+/** Pays the booking from one of them, once. */
+export const payFromPackage = (tenant: string, token: string, account: string) =>
+  api.post<{ paid: { amount: string; units: string | null; balance: string }; booking: GuestBooking }>(`${base(tenant)}/manage/${encodeURIComponent(token)}/pay_from_package`, { account });
+
+/** Pays what the booking owes with a gift card, up to its balance, once. */
+export const payWithGiftCard = (tenant: string, token: string, code: string, pin: string) =>
+  api.post<{ paid: { amount: string; balance: string; still_owed: string }; booking: GuestBooking }>(`${base(tenant)}/manage/${encodeURIComponent(token)}/pay_with_gift_card`, {
+    code: code.trim(),
+    pin: pin.trim() || undefined,
+  });

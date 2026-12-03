@@ -131,7 +131,26 @@ export interface GuestBooking {
   deposit?: Deposit | null;
   /** The location it is at. */
   place?: { id: string; name: string; address?: string | null } | null;
+  /** Paid from the client's package, and how many of its units. */
+  paid_from?: boolean;
+  paid_units?: string | null;
+  /** The business takes gift cards; the page is a signed-in client's, who may pay with a package. */
+  gift_cards?: boolean;
+  signed_in?: boolean;
 }
+
+/** An account of the client's that can pay a booking, as the server lists it. */
+export interface PackageOption {
+  account: string;
+  kind_name: string;
+  shown: string;
+  can_pay: string;
+  unit_name: string | null;
+  expires_on: string | null;
+}
+
+/** A booking the client may still pay with what they hold: active, and not paid from a package already. */
+export const payable = (b: GuestBooking): boolean => (b.status === "Confirmed" || b.status === "Pending") && !b.paid_from;
 
 /** The guest can still pay a deposit: it waits, and the booking is held for it or was released (it is still payable). */
 export const depositDue = (b: GuestBooking): boolean => b.deposit?.status === "Initiated" && (b.status === "Pending" || b.status === "Expired");

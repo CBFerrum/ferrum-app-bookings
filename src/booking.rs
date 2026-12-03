@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use ferrum_domain::flow::create_for_user;
 use ferrum_domain::flow::created;
-use ferrum_domain::util::{b, company, d, elevated, id, money, s, sys};
+use ferrum_domain::util::{b, company, d, elevated, get, id, money, rows, s, set, sys};
 use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::{Action, Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, Tx};
 use serde_json::{Value, json};
@@ -368,6 +368,10 @@ pub async fn cancel(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: &Doc, reason: O
     let patch =
         obj(json!({"status": "Cancelled", "cancellation_reason": reason, "cancelled_at": ts(Utc::now()), "cancelled_by": by, "last_change": "Cancelled"}));
     let out = update(k, ctx, tx, booking, patch, true).await?;
+    // Paid from the client's package: what it took goes back when the booking is let go in time (S3-9).
+    let start = time(booking, "start_time").ok_or_else(|| Error::internal("booking without a start"))?;
+    let in_time = by == "Business" || was == "Waitlisted" || Utc::now() <= start - st.cancel_window;
+    crate::packages::give_back(k, ctx, tx, doc_id(booking)?, in_time).await?;
     if ACTIVE.contains(&was.as_str())
         && let Some(key) = s(booking, "session_key")
         && svc.group()
@@ -543,32 +547,25 @@ pub(crate) async fn invoice(hc: &mut HookCtx<'_>, booking: &Doc) -> Result<Value
     Ok(created("SalesInvoice", &inv))
 }
 
-/// The guest's client record, the ERP Customer that invoices, CRM and Helpdesk share. A booking made
-/// on the public page gets a customer of its own, made now with the name, email and phone typed
-/// there: a typed address proves nothing, so it never finds an existing customer (whose history and
-/// account a stranger would otherwise reach). A booking staff make finds the one ERP finds for a
-/// person by the email (else the phone's digits) or makes: ERP's operation
+/// The guest's client record, the ERP Customer that invoices, CRM and Helpdesk share. A customer of the portal who is
+/// signed in books as the customer ERP knows by the address they signed in with (`selling.company.customers_of`):
+/// that address is proven, so nothing typed is matched. A booking made on the public page otherwise gets a customer of
+/// its own, made now with the name, email and phone typed there: a typed address proves nothing, so it never finds an
+/// existing customer (whose history and account a stranger would otherwise reach). A booking staff make finds the one
+/// ERP finds for a person by the email (else the phone's digits) or makes: ERP's operation
 /// `selling.company.customer_for` on the booking's company (else the settings', else the first), asked as Bookings
-/// through the gate in this transaction, once per booking (ERP holds its lock on the address to the
-/// end of it). In a workspace with no company at all, the guest gets a customer of their own, as on
-/// the public page. `None` without a guest name, or with neither an email nor a phone number of 6 to 20 digits:
-/// there is nothing to know the guest by.
+/// through the gate in this transaction, once per booking (ERP holds its lock on the address to the end of it). In a
+/// workspace with no company at all, the guest gets a customer of their own, as on the public page. `None` without a
+/// guest name, or with neither an email nor a phone number of 6 to 20 digits: there is nothing to know the guest by.
 pub(crate) async fn client_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) -> Result<Option<Uuid>> {
+    let company = company_for(tx, ctx.tenant, doc).await?;
+    if let Some(c) = signed_in_customer(k, ctx, tx, company).await? {
+        return Ok(Some(c));
+    }
     let (email, phone) = (s(doc, "guest_email").filter(|e| !e.trim().is_empty()), s(doc, "guest_phone"));
     let digits = phone.map_or(0, |p| p.chars().filter(char::is_ascii_digit).count());
     let (Some(name), true) = (s(doc, "guest_name"), email.is_some() || (6..=20).contains(&digits)) else {
         return Ok(None);
-    };
-    // ERP's operation is carried by a company record; which one does not change whom it finds (customers are the
-    // workspace's), so without one named, the workspace's first.
-    let company = match id(doc, "company").or(settings::load(tx, ctx.tenant).await?.company) {
-        Some(c) => Some(c),
-        None => {
-            sqlx::query_scalar("select id from e_company where tenant_id = $1 order by created_at, id limit 1")
-                .bind(ctx.tenant)
-                .fetch_optional(&mut **tx)
-                .await?
-        }
     };
     if let (false, Some(company), Some(booking)) = (s(doc, "source") == Some("Public"), company, id(doc, "id")) {
         let call = Invocation::new(CUSTOMER_FOR, json!({"id": company, "params": {"name": name, "email": email, "phone": phone}}))
@@ -585,8 +582,57 @@ pub(crate) async fn client_for(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) ->
     Ok(Some(doc_id(&k.insert_tx(&sys(ctx), tx, "Customer", c).await?)?))
 }
 
+/// The company ERP's operations about a booking's customer are carried by: the booking's, else the settings', else the
+/// workspace's first (customers are the workspace's, so which one does not change whom they find).
+pub(crate) async fn company_for(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<Uuid>> {
+    Ok(match id(doc, "company").or(settings::load(tx, tenant).await?.company) {
+        Some(c) => Some(c),
+        None => {
+            sqlx::query_scalar("select id from e_company where tenant_id = $1 order by created_at, id limit 1").bind(tenant).fetch_optional(&mut **tx).await?
+        }
+    })
+}
+
+/// The customer `ctx` is when it acts for a signed-in customer of the portal: the first ERP finds for the address they
+/// signed in with (`selling.company.customers_of`, asked as Bookings). `None` for anyone else, without a company, or
+/// when ERP knows none.
+pub(crate) async fn signed_in_customer(k: &Kernel, ctx: &Ctx, tx: &mut Tx, company: Option<Uuid>) -> Result<Option<Uuid>> {
+    let (true, false, Some(company)) = (ctx.outside, ctx.email.trim().is_empty(), company) else { return Ok(None) };
+    let call = Invocation::new(CUSTOMERS_OF, json!({"id": company, "params": {"email": ctx.email}}));
+    let answer = k.call_tx(&crate::keys::handle(k)?, &sys(ctx), tx, &call).await?.result;
+    Ok(answer["customers"].as_array().and_then(|c| c.first()).and_then(Value::as_str).and_then(|c| c.parse().ok()))
+}
+
 /// ERP's operation that finds or makes a person's customer, declared in the package's `uses`.
 pub(crate) const CUSTOMER_FOR: &str = "selling.company.customer_for";
+/// ERP's operation that answers the customers an address belongs to.
+pub(crate) const CUSTOMERS_OF: &str = "selling.company.customers_of";
+
+/// A submitted credit note against `inv` for `share` of it: its lines at that share of their price (a deposit
+/// settled by its terms, `payments.rs`; a booking paid from a package given back, `packages.rs`).
+pub(crate) async fn credit(k: &Kernel, ctx: &Ctx, tx: &mut Tx, actor: &Ctx, inv: &Doc, share: rust_decimal::Decimal) -> Result<Doc> {
+    let mut input = Doc::new();
+    for f in ["company", "customer", "currency", "conversion_rate", "price_list", "tax_template", "customer_address", "cost_center"] {
+        if let Some(v) = inv.get(f).filter(|v| !v.is_null()) {
+            input.insert(f.to_string(), v.clone());
+        }
+    }
+    set(&mut input, "is_return", true);
+    set(&mut input, "return_against", s(inv, "id").unwrap_or_default());
+    set(&mut input, "remarks", format!("Booking cancelled: credit of {}", s(inv, "number").unwrap_or_default()));
+    let lines: Vec<Value> = rows(inv, "items")
+        .iter()
+        .map(|l| {
+            json!({"item": l.get("item"), "qty": money(-d(l, "qty")), "price_list_rate": money((d(l, "price_list_rate") * share).round_dp(2)),
+                   "discount_percent": "0", "description": l.get("description")})
+        })
+        .collect();
+    set(&mut input, "items", Value::Array(lines));
+    let draft = k.insert_tx(actor, tx, "SalesInvoice", input).await?;
+    let note = id(&draft, "id").ok_or_else(|| Error::internal("credit note without id"))?;
+    k.submit_tx(actor, tx, "SalesInvoice", note, None).await?;
+    get(k, &sys(ctx), tx, "SalesInvoice", note).await
+}
 
 /// `guest_link`: a fresh self-service link to hand to the guest (when no email goes out).
 async fn guest_link(hc: &mut HookCtx<'_>, booking: &Doc) -> Result<Value> {
@@ -664,6 +710,9 @@ impl DocHook for BookingHook {
             "guest_link" => return Ok(Some(guest_link(hc, doc).await?)),
             "repeat" => return Ok(Some(crate::series::repeat(hc, doc, params).await?)),
             "cancel_series" => return Ok(Some(crate::series::cancel_from(hc, doc, params).await?)),
+            "package_options" => return Ok(Some(crate::packages::options(hc, doc).await?)),
+            "pay_from_package" => return Ok(Some(crate::packages::pay_from_package(hc, doc, params).await?)),
+            "pay_with_gift_card" => return Ok(Some(crate::packages::pay_with_gift_card(hc, doc, params).await?)),
             _ => return Ok(None),
         };
         Ok(Some(Value::Object(out)))

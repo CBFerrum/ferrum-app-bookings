@@ -10,7 +10,7 @@ import { Link, useLocation, useParams } from "react-router";
 import { errorMessage, t, isolate } from "@ferrum/client";
 import { Alert, Badge, Button, Dialog, Field, toast, useShellTitle, placed } from "@ferrum/kit";
 import { clockText, dayOf, dayText, whenText, zoneText } from "../zone";
-import { calendarLinks, depositDue, type GuestBooking, isLink, isTaken, payLink, pollEvery, priceText } from "./booking";
+import { calendarLinks, depositDue, type GuestBooking, isLink, isTaken, payable, payLink, pollEvery, priceText } from "./booking";
 import { ClockSwitch, Closed, Frame, Loading, useDisplay } from "./Frame";
 import { Pop } from "../Pop";
 import { Picker } from "./Picker";
@@ -96,6 +96,91 @@ function CancelDialog({ tenant, token, waitlisted, onClose, onDone }: { tenant: 
         <p className="muted">{waitlisted ? t("You lose your place in line. You can join again whenever you like.") : t("The time is given up and the business is told. You can book again whenever you like.")}</p>
         <Field label={t("Why are you cancelling? (optional)")} htmlFor="gb-reason">
           <textarea id="gb-reason" className="textarea" rows={3} maxLength={1000} value={reason} onChange={(e) => setReason(e.target.value)} />
+        </Field>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Paying with the signed-in client's package: the ones that can pay it now, then the one chosen. */
+function PackageDialog({ tenant, token, onClose, onDone }: { tenant: string; token: string; onClose: () => void; onDone: (b: GuestBooking) => void }) {
+  const q = useQuery({ queryKey: ["gb-packages", tenant, token], queryFn: ({ signal }) => site.packageOptions(tenant, token, signal).then((r) => r.paid.accounts), retry: false, staleTime: 0 });
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const choose = async (account: string) => {
+    setBusy(account);
+    setError(null);
+    try {
+      onDone((await site.payFromPackage(tenant, token, account)).booking);
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(null);
+    }
+  };
+  const list = q.data ?? [];
+  return (
+    <Dialog open onClose={onClose} title={t("Pay with your package")} footer={<Button onClick={onClose}>{t("Cancel")}</Button>}>
+      <div className="stack">
+        {error && <Alert tone="error">{isolate(error)}</Alert>}
+        {q.isPending ? (
+          <Loading label={t("Pay with your package")} />
+        ) : q.error ? (
+          <Alert tone="error">{isolate(errorMessage(q.error))}</Alert>
+        ) : list.length === 0 ? (
+          <p className="muted">{t("You have no package that can pay this booking")}</p>
+        ) : (
+          <div className="stack">
+            {list.map((a) => (
+              <Button key={a.account} loading={busy === a.account} disabled={busy !== null} onClick={() => void choose(a.account)}>
+                {isolate(a.kind_name)} · {isolate(a.shown)} · {isolate(a.unit_name ? `${a.can_pay} ${a.unit_name}` : a.can_pay)}
+                {a.expires_on ? ` · ${isolate(a.expires_on)}` : ""}
+              </Button>
+            ))}
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+/** Paying with a gift card by its code (and PIN): what it covers is paid, and what is still owed is said. */
+function GiftCardDialog({ tenant, token, onClose, onDone }: { tenant: string; token: string; onClose: () => void; onDone: (b: GuestBooking, amount: string, owed: string) => void }) {
+  const [code, setCode] = useState("");
+  const [pin, setPin] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const out = await site.payWithGiftCard(tenant, token, code, pin);
+      onDone(out.booking, out.paid.amount, out.paid.still_owed);
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={t("Pay with a gift card")}
+      footer={
+        <>
+          <Button onClick={onClose}>{t("Cancel")}</Button>
+          <Button variant="primary" loading={busy} disabled={!code.trim()} onClick={() => void submit()}>
+            {t("Pay with a gift card")}
+          </Button>
+        </>
+      }
+    >
+      <div className="stack">
+        {error && <Alert tone="error">{isolate(error)}</Alert>}
+        <Field label={t("Code")} htmlFor="gb-card-code" required>
+          <input id="gb-card-code" className="input" autoComplete="off" spellCheck={false} maxLength={100} value={code} onChange={(e) => setCode(e.target.value)} />
+        </Field>
+        <Field label={t("PIN")} htmlFor="gb-card-pin">
+          <input id="gb-card-pin" className="input" type="password" autoComplete="off" inputMode="numeric" maxLength={20} value={pin} onChange={(e) => setPin(e.target.value)} />
         </Field>
       </div>
     </Dialog>
@@ -199,6 +284,7 @@ export function ManagePage({ tenant, token }: { tenant: string; token: string })
   const { hour12 } = useDisplay();
   const [mode, setMode] = useState<"view" | "move">("view");
   const [cancelling, setCancelling] = useState(false);
+  const [paying, setPaying] = useState<"package" | "card" | null>(null);
   const key = ["gb-mine", tenant, token];
   // The payment page appears a moment after booking, and the payment arrives later still: ask again while either is awaited.
   const opened = useRef(Date.now());
@@ -351,6 +437,12 @@ export function ManagePage({ tenant, token }: { tenant: string; token: string })
                 <dd>{isolate(priceText(b.amount, catalog.data?.currency ?? null))}</dd>
               </div>
             )}
+            {b.paid_from && (
+              <div>
+                <dt>{t("Paid from your package")}</dt>
+                <dd>{b.paid_units ? isolate(b.paid_units) : "✓"}</dd>
+              </div>
+            )}
             {b.deposit?.status === "Paid" && (
               <div>
                 <dt>{t("Deposit paid")}</dt>
@@ -414,6 +506,8 @@ export function ManagePage({ tenant, token }: { tenant: string; token: string })
             {b.can_reschedule && (
               <Button onClick={() => setMode("move")}>{t("Choose another time")}</Button>
             )}
+            {payable(b) && b.signed_in && <Button onClick={() => setPaying("package")}>{t("Pay with your package")}</Button>}
+            {active && b.gift_cards && <Button onClick={() => setPaying("card")}>{t("Pay with a gift card")}</Button>}
             {b.can_cancel && (
               <Button variant="danger" onClick={() => setCancelling(true)}>
                 {b.status === "Waitlisted" ? t("Leave the waitlist") : t("Cancel booking")}
@@ -442,6 +536,31 @@ export function ManagePage({ tenant, token }: { tenant: string; token: string })
         )}
         <p className="gb-keep faint">{t("Keep this link: it is how you come back to this booking.")}</p>
       </article>
+      {paying === "package" && (
+        <PackageDialog
+          tenant={tenant}
+          token={token}
+          onClose={() => setPaying(null)}
+          onDone={(next) => {
+            update(next);
+            setPaying(null);
+            toast(t("Paid from your package"));
+          }}
+        />
+      )}
+      {paying === "card" && (
+        <GiftCardDialog
+          tenant={tenant}
+          token={token}
+          onClose={() => setPaying(null)}
+          onDone={(next, paid, owed) => {
+            update(next);
+            setPaying(null);
+            const currency = catalog.data?.currency ?? null;
+            toast(t("Paid {amount}. Still owed: {still_owed}", { amount: priceText(paid, currency), still_owed: priceText(owed, currency) }));
+          }}
+        />
+      )}
       {cancelling && (
         <CancelDialog
           tenant={tenant}

@@ -40,6 +40,9 @@ reqwest = { version = "0.12", default-features = false }
 # A staff booking's customer is ERP's operation, asked through the gate; the tests run on ERP's records (customers,
 # invoices, the ledger) and register the real app to answer it.
 ferrum-app-erp = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
+# Booking Memberships ask Finance (ERP's add-on) whether a customer holds a membership, through the gate: the tests
+# register the real add-on to answer it.
+ferrum-finance = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
 # Booking Deposits call Payments' operations through the platform's gate, never its code: the tests register the real
 # app to answer them.
 ferrum-app-payments = { git = "https://github.com/CBFerrum/ferrum-app-payments", branch = "main" }

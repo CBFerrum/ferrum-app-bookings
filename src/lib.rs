@@ -18,8 +18,10 @@ mod departures;
 pub mod engine;
 mod ics;
 mod keys;
+mod memberships;
 mod notify;
 mod outside;
+mod packages;
 mod payments;
 mod reports;
 mod series;
@@ -76,11 +78,44 @@ pub fn register(hooks: &mut HookRegistry) {
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
         h.register("Booking", Arc::new(payments::BookingHook));
     });
+    // The connector with Finance: only where Booking Memberships is installed.
+    hooks.scoped(&[memberships::PACKAGE.to_string()], |h| {
+        h.register("Booking", Arc::new(memberships::Members));
+    });
 }
 
 /// The manifest of the connector app with Payments (`connectors/payments/app.yaml`): its package is
 /// `bookings_payments`, its code this crate's. It ships with Bookings.
 pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.yaml");
+
+/// The manifest of the connector app with Finance (`connectors/memberships/app.yaml`): its package is
+/// `bookings_memberships`, its code this crate's. It ships with Bookings.
+pub const MEMBERSHIPS_MANIFEST: &str = include_str!("../connectors/memberships/app.yaml");
+
+/// Gives back onto its package what a cancelled booking took from it, when it was let go in time (by the business, or
+/// before the cancellation window), once (`packages.rs`). It runs as part of every cancellation; it is offered here so a
+/// second run can be shown to change nothing.
+pub async fn give_back(k: &Kernel, tenant: Uuid, booking: Uuid) -> Result<()> {
+    let ctx = ferrum_kernel::Ctx::system(tenant, k.registry.schema(tenant).await?);
+    let mut tx = k.db.tenant_tx(tenant).await?;
+    let b = k.get_tx(&ctx, &mut tx, "Booking", booking, true).await?;
+    if ferrum_domain::util::s(&b, "status") != Some("Cancelled") {
+        return Ok(());
+    }
+    let st = settings::load(&mut tx, tenant).await?;
+    let st = match ferrum_domain::util::id(&b, "service") {
+        Some(sid) => match calendar::service(&mut tx, tenant, sid).await? {
+            Some(svc) => st.for_service(&svc),
+            None => st,
+        },
+        None => st,
+    };
+    let in_time = ferrum_domain::util::s(&b, "cancelled_by") == Some("Business")
+        || matches!((time(&b, "cancelled_at"), time(&b, "start_time")), (Some(at), Some(start)) if at <= start - st.cancel_window);
+    packages::give_back(k, &ctx, &mut tx, booking, in_time).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
@@ -153,6 +188,8 @@ mod tests {
         all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
         // Booking Deposits are payments of Payments'.
         all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
+        // Booking Memberships ask ERP's Finance.
+        all.extend(ferrum_finance::packages().expect("Finance's packages"));
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "payments".into(), payments::PACKAGE.into()], &[], 1)
@@ -165,7 +202,18 @@ mod tests {
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         // What it asks of ERP, too.
         let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
-        assert_eq!(own, [(crate::booking::CUSTOMER_FOR, "^0.2")]);
+        assert_eq!(
+            own,
+            [
+                (crate::booking::CUSTOMER_FOR, "^0.2"),
+                (crate::booking::CUSTOMERS_OF, "^0.2"),
+                (crate::packages::OPTIONS, "^0.2.5"),
+                (crate::packages::REDEEM_HELD, "^0.4.4"),
+                (crate::packages::REFUND_HELD, "^0.4.4"),
+                (crate::packages::PROVE, "^0.4"),
+                (crate::packages::REDEEM, "^0.4"),
+            ]
+        );
         let schema = ferrum_meta::effective::build(&catalog, &["bookings".to_string()], &[], 1).unwrap_or_else(|e| panic!("{e}"));
         assert!(schema.warnings.is_empty(), "{:?}", schema.warnings);
         assert!(schema.entity("BookingSettings").is_some_and(|e| e.secret_fields().count() == 1));

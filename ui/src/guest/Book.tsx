@@ -9,7 +9,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Banknote, ChevronLeft, CircleCheck, Clock, Globe, MapPin, Users } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
-import { ApiError, bootstrap, t, isolate } from "@ferrum/client";
+import { ApiError, bootstrap, errorMessage, t, isolate } from "@ferrum/client";
 import { Alert, Button, Field, StatePanel, useShellTitle } from "@ferrum/kit";
 import { Nothing } from "../states";
 import { dayOf, isDate, whenText, zoneList, zoneText } from "../zone";
@@ -398,6 +398,9 @@ function Details({ tenant, service, currency, at, staff, seats, zone, loc, waitl
       const found = serverErrors(err, service.questions);
       // A connection that dropped may have booked it: say so, rather than invite a second try.
       if (err instanceof ApiError && err.status === 0) found.general = [t("We could not reach the server, so we cannot tell whether your booking went through. Please check your email for a confirmation before trying again.")];
+      // A service for members (Booking Memberships): said in the guest's language, with where to join when the business gave it.
+      const said = errorMessage(err);
+      if (/^this service is for members/i.test(said)) found.general = [t("This service is for members"), ...(said.includes("http") ? [said.slice(said.indexOf("http"))] : [])];
       setErrors(found);
       firstProblem();
     } finally {

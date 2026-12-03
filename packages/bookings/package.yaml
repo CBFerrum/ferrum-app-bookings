@@ -1,12 +1,20 @@
 package: bookings
-version: 0.1.1
+version: 0.2.0
 label: Bookings
 description: "Appointment scheduling: services, staff and resources, availability, a public booking page, reminders, reschedules and paid bookings"
 depends: [core, selling, accounting]
 # A staff booking's guest becomes ERP's customer for that person, found or made by ERP (never by a typed address on the
-# public page: those get a customer of their own).
+# public page: those get a customer of their own; a signed-in client is the customer of the address they signed in with).
+# A booking is paid from what its client holds in ERP's stored value, or with a gift card, and a package's unit comes
+# back when it is cancelled in time (src/packages.rs).
 uses:
   - {capability: selling.company.customer_for, version: "^0.2"}
+  - {capability: selling.company.customers_of, version: "^0.2"}
+  - {capability: selling.sales_invoice.stored_value_options, version: "^0.2.5"}
+  - {capability: accounting.stored_value_account.redeem_held, version: "^0.4.4"}
+  - {capability: accounting.stored_value_account.refund_held, version: "^0.4.4"}
+  - {capability: accounting.stored_value_kind.prove, version: "^0.4"}
+  - {capability: accounting.stored_value_kind.redeem, version: "^0.4"}
 
 # Bookings' own tables: none holds money.
 plain_tables: [bookings_token, bookings_notice, bookings_outside_busy]
@@ -53,11 +61,11 @@ roles:
       - {entity: BookingSettings, read: true}
       - {entity: Customer, read: true}
   - name: Booking Guest
-    description: "Held by every customer of the portal: their own bookings (made with their proven email address) to read and to cancel within the guest window the booking page gives, and the services to read. Staff, rooms, notes, invoices and the schedule's internals are not shown."
+    description: "Held by every customer of the portal: their own bookings (made with their proven email address) to read, to cancel within the guest window the booking page gives, and to pay from their package or with a gift card, and the services to read. Staff, rooms, notes, invoices and the schedule's internals are not shown."
     portal: true
     portal_default: true
     permissions:
-      - {entity: Booking, read: true, via: guest_email, actions: [cancel_booking],
+      - {entity: Booking, read: true, via: guest_email, actions: [cancel_booking, package_options, pay_from_package, pay_with_gift_card],
          hide: [staff, staff_email, resource, customer, notes, company, item, sales_invoice, block_start, block_end, session_key, notice_version, notified_version,
                 outside_clash, outside_clash_since, outside_clash_kept, closed_clash]}
       - {entity: BookingService, read: true}

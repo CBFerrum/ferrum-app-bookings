@@ -266,7 +266,9 @@ async fn scenario() {
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
     // Bookings without its Commerce connector, which deposits_end_to_end tests.
-    packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| p.name() != "bookings_payments"));
+    packages.extend(
+        ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| !["bookings_payments", "bookings_memberships"].contains(&p.name())),
+    );
     packages.push(mail_stand_in());
     let catalog = Catalog::from_packages(packages).expect("catalog");
     let mut hooks = HookRegistry::default();
@@ -802,7 +804,9 @@ async fn scenario() {
         ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
         let mut packages = ferrum_domain::packages().expect("platform packages");
         packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-        packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| p.name() != "bookings_payments"));
+        packages.extend(
+            ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| !["bookings_payments", "bookings_memberships"].contains(&p.name())),
+        );
         packages.push(mail_stand_in());
         let mut hooks = HookRegistry::default();
         ferrum_domain::register(&mut hooks);
@@ -1315,7 +1319,24 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     if payments {
         packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
     }
-    packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| payments || p.name() != "bookings_payments"));
+    // ERP's Finance, for Booking Memberships; "finance_refused": its connector's `uses` left out of the catalog, so the
+    // gate refuses the call as it does where Finance cannot answer.
+    let finance = extra.contains(&"finance");
+    if finance {
+        packages.extend(ferrum_finance::packages().expect("Finance's packages"));
+    }
+    packages.extend(
+        ferrum_app_bookings::packages()
+            .expect("app packages")
+            .into_iter()
+            .filter(|p| (payments || p.name() != "bookings_payments") && (finance || p.name() != "bookings_memberships"))
+            .map(|mut p| {
+                if p.name() == "bookings_memberships" && extra.contains(&"finance_refused") {
+                    p.manifest.uses.clear();
+                }
+                p
+            }),
+    );
     // "comms_app" is the real Mail, Chat and Calendar app (for the meetings it makes); otherwise the stand-in.
     let real_comms = extra.contains(&"comms_app");
     if real_comms {
@@ -1352,6 +1373,9 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
         let comms_packages: Vec<String> = ferrum_app_comms::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
         hooks.own("comms", &comms_packages);
     }
+    if finance {
+        ferrum_finance::register(&mut hooks);
+    }
     if commerce {
         hooks.app("commerce", &[], ferrum_app_commerce::register);
         let commerce_packages: Vec<String> = ferrum_app_commerce::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
@@ -1373,7 +1397,7 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     let k = Kernel::boot(db, catalog, hooks, settings, mailer).await.expect("boot");
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let mut installed = vec!["bookings".to_string()];
-    installed.extend(extra.iter().map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()));
+    installed.extend(extra.iter().filter(|p| **p != "finance_refused").map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()));
     let tenant = k
         .create_tenant(NewTenant {
             slug: slug.into(),
@@ -3338,5 +3362,332 @@ async fn deposits_through_payments() {
     let payments = "select count(*) from e_payment_intent where tenant_id = $1 and source_id = $2::text";
     for b in [first, second, third, fourth, fifth] {
         assert_eq!(t.scalar(payments, Some(b)).await, 1, "one payment per booking");
+    }
+}
+
+/// A request of the booking page from a signed-in person (a customer of the portal).
+async fn site_as(t: &T, user: &Ctx, method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value), Error> {
+    let req = SiteRequest {
+        tenant: t.tenant,
+        user: Some(user.clone()),
+        method: method.into(),
+        path: path.into(),
+        query: Map::new(),
+        headers: Map::new(),
+        body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+        client_ip: "10.7.0.1".into(),
+    };
+    let r = t.site.handle(&t.k, req).await?;
+    Ok((r.status, serde_json::from_slice(&r.body).expect("json body")))
+}
+
+#[test]
+fn packages_and_gift_cards_end_to_end() {
+    run(packages_and_gift_cards());
+}
+
+/// S3-9: a client pays a booking from the package they hold (ERP's stored value of units) or with a gift card (a money
+/// kind), through ERP's operations; a unit comes back when they cancel in time, once. Booking Deposits are installed
+/// (for the deposit service), Booking Memberships are not (without_finance_packages_still_work).
+async fn packages_and_gift_cards() {
+    let t = boot("packs", &["payments", "bookings_payments", "comms"]).await;
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let at = |hhmm: &str| local(ist, day, hhmm);
+    let stepped = |c: Ctx| Ctx { proof: ferrum_kernel::controls::Proof::Person { at: Some(Utc::now()), staff: true }, ..c };
+    let a = stepped(at_screen(&t.k, &t.admin).await);
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let cid = uid(&t.insert(&a, "Company", json!({"company_name": "Pack Studio", "abbr": "PK", "default_currency": inr["id"]})).await).to_string();
+    let account = |name: &'static str| {
+        let (t, cid) = (&t, cid.clone());
+        async move { t.find_one("Account", json!({"account_name": name, "company": cid})).await["id"].clone() }
+    };
+    let current = account("Current Liabilities").await;
+    let cards =
+        t.insert(&a, "Account", json!({"account_name": "Gift Cards", "company": cid, "parent_account": current, "root_type": "Liability"})).await["id"].clone();
+    let packs =
+        t.insert(&a, "Account", json!({"account_name": "Class Packs", "company": cid, "parent_account": current, "root_type": "Liability"})).await["id"]
+            .clone();
+    let (income, goodwill) = (account("Other Income").await, account("Administrative Expenses").await);
+    // Booking Deposits' payment account, for the one service that takes a deposit.
+    let bank = account("Primary Bank").await;
+    let pay_account = uid(&t
+        .insert(
+            &a,
+            "PaymentAccount",
+            json!({"account_name": "Bank transfer", "company": cid, "currency": inr["id"], "capture": "Automatic", "clearing_account": bank, "instructions": "Pay to account 12345"}),
+        )
+        .await);
+    run_jobs(&t.k).await;
+    let services_group = t.find_one("ItemGroup", json!({"group_name": "Services"})).await;
+    let nos = t.find_one("Uom", json!({"uom_name": "Nos"})).await;
+    let item = |code: &'static str| {
+        let (t, a, g, u) = (&t, &a, services_group["id"].clone(), nos["id"].clone());
+        async move { uid(&t.insert(a, "Item", json!({"item_code": code, "item_name": code, "item_group": g, "stock_uom": u, "is_stock_item": false})).await) }
+    };
+    let (class_item, deep_item) = (item("CLASS").await, item("DEEP").await);
+    // A kind of units covering the class, held by its customer; a money kind for gift cards.
+    let pack = uid(&t
+        .insert(
+            &a,
+            "StoredValueKind",
+            json!({"kind_name": "Class pack", "company": cid, "holds": "Units", "unit_name": "class", "items": [{"item": class_item.to_string()}],
+                   "held_by": "Customer", "liability_account": packs, "income_account": income, "adjustment_account": goodwill}),
+        )
+        .await);
+    let gift = uid(&t
+        .insert(&a, "StoredValueKind", json!({"kind_name": "Gift card", "company": cid, "liability_account": cards, "adjustment_account": goodwill}))
+        .await);
+    let manager = t.user("manager@packs.test", &["Bookings Manager"]).await;
+    t.insert(
+        &manager,
+        "BookingSettings",
+        json!({"company": cid, "public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60,
+               "cancellation_window_hours": 24, "reschedule_window_hours": 0, "gift_card_kind": gift.to_string(), "bpay_payment_account": pay_account.to_string()}),
+    )
+    .await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let mira = t
+        .insert(&manager, "BookingStaff", json!({"display_name": "Mira", "email": "mira@packs.test", "time_zone": "Asia/Kolkata", "working_hours": every}))
+        .await;
+    let service = |name: &'static str, price: &'static str, item: Uuid, extra: Value| {
+        let (t, manager, mira) = (&t, &manager, &mira);
+        async move {
+            let mut v = json!({"service_name": name, "duration_minutes": 60, "price": price, "item": item.to_string(), "staff": [{"staff": sid(mira)}]});
+            v.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+            uid(&t.insert(manager, "BookingService", v).await)
+        }
+    };
+    let class = service("Class", "20", class_item, json!({})).await;
+    // Cancelled online up to a year ahead: three days ahead is inside its window.
+    let strict = service("Strict class", "20", class_item, json!({"cancellation_window_hours": 8760})).await;
+    let deep = service("Deep tissue", "50", deep_item, json!({})).await;
+    let facial = service("Facial", "1000", deep_item, json!({"bpay_deposit_percent": "30"})).await;
+    // The client: ERP's customer for their address, holding five classes, and the portal person signed in with it.
+    let kim = uid(&t.insert(&a, "Customer", json!({"customer_name": "Kim", "customer_type": "Individual", "email": "kim@example.test"})).await);
+    let issue = |kind: Uuid, amount: &'static str, holder: Option<Uuid>, code: Option<&'static str>, key: &'static str| {
+        let (t, a) = (&t, &a);
+        async move {
+            let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+            let out = ferrum_app_erp::stored_value::issue(&t.k, a, &mut tx, kind, amount.parse().unwrap(), "sold at the desk", holder, code, None, key)
+                .await
+                .expect("issued");
+            tx.commit().await.unwrap();
+            out["account"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let kims = issue(pack, "5", Some(kim), None, "pack-kim").await;
+    const CODE: &str = "GIFT-3000-0000-7777";
+    let card = issue(gift, "30", None, Some(CODE), "card-30").await;
+    let portal = {
+        let id = t.k.create_user(&a, "kim@example.test", "Kim", None, &[], false).await.expect("user");
+        t.k.set_user_kind(&a, id, "portal").await.expect("a portal person");
+        let version = t.k.token_version(t.tenant, id).await.expect("token version");
+        t.k.load_ctx(t.tenant, id, Some(version), "packs".into()).await.expect("ctx")
+    };
+    let balance = |acc: Uuid| {
+        let t = &t;
+        async move { dec_of(&t.get("StoredValueAccount", acc).await["balance"]) }
+    };
+    let bookings = "select count(*) from e_booking where tenant_id = $1 and $2::uuid is null";
+    let credit_notes = "select count(*) from e_sales_invoice where tenant_id = $1 and is_return and return_against = $2 and docstatus = 1";
+    let booked = |v: &Value| {
+        let t = &t;
+        let number = v["booking"]["number"].as_str().unwrap().to_string();
+        async move { t.find_one("Booking", json!({"number": number})).await }
+    };
+
+    // ───────────── without_finance_packages_still_work: no Booking Memberships, none of its fields ─────────────
+    let schema = t.k.registry.schema(t.tenant).await.unwrap();
+    assert!(schema.entity("BookingService").unwrap().field("bmem_access").is_none(), "no bmem_ field without the connector");
+
+    // ───────────── a_signed_in_client_books_with_their_package ─────────────
+    let body = |svc: Uuid, hhmm: &str, pay_with: Value| json!({"service": svc.to_string(), "start_time": rfc(at(hhmm)), "name": "Kim", "email": "kim@example.test", "pay_with": pay_with});
+    let (status, v) =
+        site_as(&t, &portal, "POST", "/book", Some(body(class, "10:00", json!({"account": kims.to_string()})))).await.expect("booked with the package");
+    assert_eq!(status, 201);
+    assert_eq!((v["booking"]["paid_from"].clone(), dec_of(&v["booking"]["paid_units"])), (json!(true), "1".to_string()), "{v}");
+    let first = booked(&v).await;
+    let first_token = v["token"].as_str().unwrap().to_string();
+    assert_eq!(first["customer"], json!(kim.to_string()), "the customer of the address they signed in with (customers_of)");
+    assert_eq!((first["paid_from"].clone(), dec_of(&first["paid_units"])), (json!(kims.to_string()), "1".to_string()));
+    let invoice = t.get("SalesInvoice", first["sales_invoice"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!((invoice["docstatus"].clone(), dec_of(&invoice["outstanding_amount"])), (json!(1), "0".to_string()), "the invoice is paid");
+    assert_eq!(balance(kims).await, "4");
+
+    // ───────────── a_guest_cannot_use_a_package_without_signing_in ─────────────
+    let before = t.scalar(bookings, None).await;
+    let e = t.book(body(class, "11:00", json!({"account": kims.to_string()}))).await.unwrap_err();
+    assert_eq!(e.status(), 403, "{e:?}");
+    assert!(messages(&e).contains("sign in to pay with a package"), "{}", messages(&e));
+    assert_eq!(t.scalar(bookings, None).await, before, "no booking is made");
+    assert_eq!(balance(kims).await, "4");
+
+    // ───────────── a_package_pays_once: asked again on the booking's page, under no key of the first ─────────────
+    let again = site_as(&t, &portal, "POST", &format!("/manage/{first_token}/pay_from_package"), Some(json!({"account": kims.to_string()}))).await.unwrap_err();
+    assert!(matches!(&again, Error::Conflict(m) if m.contains("already paid from a package")), "{again:?}");
+    assert!(t.action(&manager, "Booking", uid(&first), "pay_from_package", json!({"account": kims.to_string()})).await.is_err(), "nor by staff");
+    assert_eq!(balance(kims).await, "4", "not 3");
+
+    // ───────────── cancelling_in_time_gives_the_unit_back_once ─────────────
+    t.post_pub(&format!("/manage/{first_token}/cancel"), json!({"reason": "Cannot come"})).await.expect("cancelled in time");
+    let b = t.get("Booking", uid(&first)).await;
+    assert_eq!((b["status"].clone(), b["paid_back"].clone()), (json!("Cancelled"), json!(true)));
+    assert_eq!(t.scalar(credit_notes, Some(invoice["id"].as_str().unwrap().parse().unwrap())).await, 1, "a credit note");
+    assert_eq!(balance(kims).await, "5", "the class is back");
+    ferrum_app_bookings::give_back(&t.k, t.tenant, uid(&first)).await.expect("a second run");
+    assert_eq!(balance(kims).await, "5", "once");
+    assert_eq!(t.scalar(credit_notes, Some(invoice["id"].as_str().unwrap().parse().unwrap())).await, 1, "one credit note");
+
+    // ───────────── cancelling_late_keeps_the_unit; the business's cancellation gives it back ─────────────
+    let (_, v) = site_as(&t, &portal, "POST", "/book", Some(body(strict, "12:00", json!({"account": kims.to_string()})))).await.expect("booked");
+    let late = booked(&v).await;
+    assert_eq!(balance(kims).await, "4");
+    t.act(&manager, "Booking", uid(&late), "cancel_booking", json!({"reason": "Phoned: cannot come"})).await;
+    let late_invoice: Uuid = late["sales_invoice"].as_str().unwrap().parse().unwrap();
+    assert_ne!(t.get("Booking", uid(&late)).await["paid_back"], json!(true), "kept: cancelled inside its window");
+    assert_eq!(balance(kims).await, "4", "the unit is spent");
+    assert_eq!(t.scalar(credit_notes, Some(late_invoice)).await, 0, "no credit note");
+    let (_, v) = site_as(&t, &portal, "POST", "/book", Some(body(strict, "13:00", json!({"account": kims.to_string()})))).await.expect("booked");
+    let ours = booked(&v).await;
+    assert_eq!(balance(kims).await, "3");
+    t.act(&manager, "Booking", uid(&ours), "cancel_by_business", json!({"reason": "Mira is away"})).await;
+    assert_eq!(t.get("Booking", uid(&ours)).await["paid_back"], json!(true));
+    assert_eq!(balance(kims).await, "4", "the business let it go: back whatever the window");
+
+    // ───────────── a_gift_card_pays_a_booking_in_part ─────────────
+    let v = t.book(json!({"service": deep.to_string(), "start_time": rfc(at("14:00")), "name": "Lee", "email": "lee@example.test"})).await.expect("booked");
+    let token = v["token"].as_str().unwrap().to_string();
+    assert_eq!(v["booking"]["gift_cards"], json!(true), "the page offers gift cards");
+    let paid = t.post_pub(&format!("/manage/{token}/pay_with_gift_card"), json!({"code": CODE})).await.expect("paid with the card");
+    assert_eq!(
+        (dec_of(&paid["paid"]["amount"]), dec_of(&paid["paid"]["balance"]), dec_of(&paid["paid"]["still_owed"])),
+        ("30".to_string(), "0".to_string(), "20".to_string()),
+        "{paid}"
+    );
+    assert_eq!(balance(card).await, "0");
+    let code_seen = |table: &'static str| {
+        let t = &t;
+        async move { t.scalar(&format!("select count(*) from {table} x where $1::uuid is not null and $2::uuid is null and x::text like '%{CODE}%'"), None).await }
+    };
+    assert_eq!(code_seen("audit_event").await, 0, "the code is in no audit entry");
+    assert_eq!(code_seen("logic_effect").await, 0, "nor in a receipt");
+
+    // ───────────── a_deposit_service_refuses_pay_with_at_booking ─────────────
+    let before = t.scalar(bookings, None).await;
+    let e = t
+        .book(json!({"service": facial.to_string(), "start_time": rfc(at("15:00")), "name": "Lee", "email": "lee@example.test", "pay_with": {"gift_card": {"code": CODE}}}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status(), 422, "{e:?}");
+    assert!(messages(&e).contains("this service takes a deposit: pay it on the booking's page"), "{}", messages(&e));
+    assert_eq!(t.scalar(bookings, None).await, before, "no booking is made");
+}
+
+#[test]
+fn memberships_end_to_end() {
+    run(memberships());
+}
+
+/// S3-9, Booking Memberships: a members-only service refuses a customer whose subscriptions give no access, and a
+/// member pays the member price; where Finance cannot answer, a members-only service is closed and others book at their
+/// price.
+async fn memberships() {
+    // members_only_services_refuse_non_members, members_get_the_member_rate
+    members_with(false).await;
+    // finance_unavailable_refuses_members_only
+    members_with(true).await;
+}
+
+async fn members_with(refused: bool) {
+    let extra: &[&str] = if refused { &["finance", "bookings_memberships", "finance_refused"] } else { &["finance", "bookings_memberships"] };
+    let t = boot(if refused { "members-off" } else { "members" }, extra).await;
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let at = |hhmm: &str| rfc(local(ist, day, hhmm));
+    let a = at_screen(&t.k, &t.admin).await;
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let cid = uid(&t.insert(&a, "Company", json!({"company_name": "Yoga Club", "abbr": "YC", "default_currency": inr["id"]})).await).to_string();
+    let services_group = t.find_one("ItemGroup", json!({"group_name": "Services"})).await;
+    let nos = t.find_one("Uom", json!({"uom_name": "Nos"})).await;
+    let item = uid(&t
+        .insert(
+            &a,
+            "Item",
+            json!({"item_code": "YOGA", "item_name": "Yoga", "item_group": services_group["id"], "stock_uom": nos["id"], "is_stock_item": false}),
+        )
+        .await)
+    .to_string();
+    // What the plan gives, the plan, and one customer who holds it.
+    let access = uid(&t.insert(&a, "SubscriptionAccess", json!({"access_name": "Studio members"})).await).to_string();
+    let plan = uid(&t
+        .insert(
+            &a,
+            "SubscriptionPlan",
+            json!({"plan_name": "Monthly membership", "item": item, "currency": inr["id"], "price": "100", "billing_interval": "Month", "access": [{"access": access}]}),
+        )
+        .await)
+    .to_string();
+    let customer = |name: &'static str| {
+        let (t, a) = (&t, &a);
+        async move { uid(&t.insert(a, "Customer", json!({"customer_name": name, "customer_type": "Individual"})).await).to_string() }
+    };
+    let (member, other) = (customer("Mem").await, customer("Otto").await);
+    let today = Utc::now().with_timezone(&ist).date_naive().to_string();
+    t.insert(&a, "Subscription", json!({"company": cid, "customer": member, "plans": [{"plan": plan, "qty": 1}], "start_date": today})).await;
+    let manager = t.user("manager@members.test", &["Bookings Manager"]).await;
+    t.insert(
+        &manager,
+        "BookingSettings",
+        json!({"company": cid, "public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60, "bmem_join_url": "https://shop.example/plan"}),
+    )
+    .await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let tara = t
+        .insert(&manager, "BookingStaff", json!({"display_name": "Tara", "email": "tara@members.test", "time_zone": "Asia/Kolkata", "working_hours": every}))
+        .await;
+    let members_only = uid(&t
+        .insert(
+            &manager,
+            "BookingService",
+            json!({"service_name": "Members yoga", "duration_minutes": 60, "price": "20", "item": item, "staff": [{"staff": sid(&tara)}],
+                   "bmem_access": access, "bmem_members_only": true}),
+        )
+        .await)
+    .to_string();
+    let open = uid(&t
+        .insert(
+            &manager,
+            "BookingService",
+            json!({"service_name": "Open yoga", "duration_minutes": 60, "price": "20", "capacity": 4, "item": item, "staff": [{"staff": sid(&tara)}],
+                   "bmem_access": access, "bmem_member_rate": "12"}),
+        )
+        .await)
+    .to_string();
+    let book = |service: &str, hhmm: &str, customer: &str, seats: i64| {
+        let (t, manager) = (&t, &manager);
+        let v = json!({"service": service, "start_time": at(hhmm), "customer": customer, "seats": seats});
+        async move { t.k.insert(manager, "Booking", obj(v)).await }
+    };
+
+    if !refused {
+        // ───────────── members_only_services_refuse_non_members ─────────────
+        let e = book(&members_only, "10:00", &other, 1).await.unwrap_err();
+        assert!(messages(&e).contains("this service is for members"), "{}", messages(&e));
+        assert!(messages(&e).contains("Join at https://shop.example/plan"), "{}", messages(&e));
+        let ok = book(&members_only, "10:00", &member, 1).await.expect("a member books");
+        assert_eq!(ok["status"], json!("Confirmed"));
+
+        // ───────────── members_get_the_member_rate ─────────────
+        let m = book(&open, "12:00", &member, 2).await.expect("a member books");
+        assert_eq!((dec_of(&m["rate"]), dec_of(&m["amount"])), ("12".to_string(), "24".to_string()), "the member price, times the seats");
+        let n = book(&open, "12:00", &other, 2).await.expect("a non-member books");
+        assert_eq!((dec_of(&n["rate"]), dec_of(&n["amount"])), ("20".to_string(), "40".to_string()), "the price");
+    } else {
+        // ───────────── finance_unavailable_refuses_members_only ─────────────
+        let e = book(&members_only, "10:00", &member, 1).await.unwrap_err();
+        assert!(messages(&e).contains("membership cannot be checked right now: this service cannot be booked online"), "{}", messages(&e));
+        let n = book(&open, "12:00", &member, 2).await.expect("not members-only: booked");
+        assert_eq!((dec_of(&n["rate"]), dec_of(&n["amount"])), ("20".to_string(), "40".to_string()), "at its price");
     }
 }

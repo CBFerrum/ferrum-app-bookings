@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use chrono_tz::Tz;
 use ferrum_domain::util::{d, id, money, rows, s, sys};
-use ferrum_kernel::{Ctx, Doc, Error, FieldError, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, with_retry};
+use ferrum_kernel::{Ctx, Doc, Error, FieldError, HookCtx, Kernel, Result, Site, SiteRequest, SiteResponse, Tx, with_retry};
 use serde_json::{Map, Value, json};
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
@@ -47,19 +47,28 @@ impl Site for BookingSite {
             ("GET", ["slots"]) => (200, open_slots(k, &ctx, &req).await?),
             ("POST", ["book"]) => {
                 throttle(k, req.tenant, &req.client_ip).await?;
-                book(k, &ctx, &body_of(&req)?).await?
+                book(k, &ctx, req.user.as_ref(), &body_of(&req)?).await?
             }
-            ("GET", ["manage", tok]) => (200, manage(k, &ctx, tok).await?),
+            ("GET", ["manage", tok]) => (200, manage(k, &ctx, req.user.as_ref(), tok).await?),
+            ("GET", ["manage", tok, "packages"]) => (200, pay(k, &ctx, req.user.as_ref(), tok, Pay::Options).await?),
+            ("POST", ["manage", tok, "pay_from_package"]) => {
+                throttle(k, req.tenant, &req.client_ip).await?;
+                (200, pay(k, &ctx, req.user.as_ref(), tok, Pay::Package(Value::Object(body_of(&req)?))).await?)
+            }
+            ("POST", ["manage", tok, "pay_with_gift_card"]) => {
+                throttle(k, req.tenant, &req.client_ip).await?;
+                (200, pay(k, &ctx, req.user.as_ref(), tok, Pay::Card(Value::Object(body_of(&req)?))).await?)
+            }
             ("GET", ["manage", tok, "slots"]) => (200, manage_slots(k, &ctx, &req, tok).await?),
             ("POST", ["manage", tok, "cancel"]) => {
                 throttle(k, req.tenant, &req.client_ip).await?;
                 let body = body_of(&req)?;
-                (200, change(k, &ctx, tok, Change::Cancel(body.get("reason").and_then(Value::as_str).map(str::to_string))).await?)
+                (200, change(k, &ctx, req.user.as_ref(), tok, Change::Cancel(body.get("reason").and_then(Value::as_str).map(str::to_string))).await?)
             }
             ("POST", ["manage", tok, "reschedule"]) => {
                 throttle(k, req.tenant, &req.client_ip).await?;
                 let m = booking::parse_move(&Value::Object(body_of(&req)?))?;
-                (200, change(k, &ctx, tok, Change::Move(m)).await?)
+                (200, change(k, &ctx, req.user.as_ref(), tok, Change::Move(m)).await?)
             }
             _ => return Err(Error::NotFound("page".into())),
         };
@@ -285,8 +294,70 @@ fn language_tag(l: &str) -> bool {
         && parts.all(|p| (2..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// `POST /book`: a guest's booking. Returns it with its self-service token.
-async fn book(k: &Kernel, ctx: &Ctx, body: &Map<String, Value>) -> Result<(u16, Value)> {
+/// A signed-in customer of the portal making the request: their address is proven by their sign-in.
+fn customer_of(user: Option<&Ctx>) -> Option<&Ctx> {
+    user.filter(|u| u.outside && !u.email.trim().is_empty())
+}
+
+/// How a booking is paid from what its client holds (S3-9): what can pay it, from a package, with a gift card.
+enum Pay {
+    Options,
+    Package(Value),
+    Card(Value),
+}
+
+/// `pay_with` of a booking: `{account}` (a signed-in client's package) or `{gift_card: {code, pin}}`; and who pays: the
+/// signed-in client for a package (anyone else is refused), the client or the guest for a card.
+fn pay_with(body: &Map<String, Value>, ctx: &Ctx, user: Option<&Ctx>) -> Result<Option<(Pay, Ctx)>> {
+    let what = match body.get("pay_with") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) if v.get("account").is_some() => Pay::Package(json!({"account": v["account"]})),
+        Some(v) if v.get("gift_card").is_some_and(Value::is_object) => Pay::Card(v["gift_card"].clone()),
+        Some(_) => return Err(Error::Validation(vec![FieldError::new("pay_with", "is {account} or {gift_card: {code, pin}}")])),
+    };
+    let payer = match (&what, customer_of(user)) {
+        (_, Some(u)) => u.clone(),
+        (Pay::Card(_), None) => ctx.clone(),
+        _ => return Err(Error::Forbidden("sign in to pay with a package".into())),
+    };
+    Ok(Some((what, payer)))
+}
+
+/// The matching function of `packages.rs` on booking `b`, as `who`, in `tx`.
+async fn pay_in(k: &Kernel, who: &Ctx, tx: &mut Tx, b: &Doc, what: &Pay) -> Result<Value> {
+    let entity = who.schema.entity("Booking").cloned().ok_or_else(|| Error::internal("no Booking in the schema"))?;
+    let mut hc = HookCtx { kernel: k, ctx: who, tx, entity: &entity };
+    match what {
+        Pay::Options => crate::packages::options(&mut hc, b).await,
+        Pay::Package(p) => crate::packages::pay_from_package(&mut hc, b, p).await,
+        Pay::Card(p) => crate::packages::pay_with_gift_card(&mut hc, b, p).await,
+    }
+}
+
+/// `GET /manage/{token}/packages`, `POST /manage/{token}/pay_from_package {account}` and `/pay_with_gift_card {code,
+/// pin}`: the booking's page pays it as `Booking`'s actions of the same names do; a package only for a signed-in client.
+async fn pay(k: &Kernel, ctx: &Ctx, user: Option<&Ctx>, tok: &str, what: Pay) -> Result<Value> {
+    let who = match (&what, customer_of(user)) {
+        (_, Some(u)) => u.clone(),
+        (Pay::Card(_), None) => ctx.clone(),
+        _ => return Err(Error::Forbidden("sign in to pay with a package".into())),
+    };
+    with_retry(|| async {
+        let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+        let (st, b) = by_token(k, ctx, &mut tx, tok, true).await?;
+        let answer = pay_in(k, &who, &mut tx, &b, &what).await?;
+        let after = k.get_tx(ctx, &mut tx, "Booking", doc_id(&b)?, false).await?;
+        let root = settings::site_root(&mut tx, ctx.tenant).await?;
+        let view = guest_view(k, ctx, &mut tx, &after, &st, &root, tok, true).await?;
+        tx.commit().await?;
+        Ok(json!({"paid": answer, "booking": view}))
+    })
+    .await
+}
+
+/// `POST /book`: a guest's booking. Returns it with its self-service token. A signed-in client of the portal books as
+/// their own customer, and may pay with their package at once (`pay_with`); anyone may pay with a gift card.
+async fn book(k: &Kernel, ctx: &Ctx, user: Option<&Ctx>, body: &Map<String, Value>) -> Result<(u16, Value)> {
     // A form field people never see: whatever fills it is a bot, answered like a person.
     if body.get("website").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
         return Ok((201, json!({"status": "received"})));
@@ -365,9 +436,19 @@ async fn book(k: &Kernel, ctx: &Ctx, body: &Map<String, Value>) -> Result<(u16, 
     };
     let waitlist = body.get("waitlist").and_then(Value::as_bool).unwrap_or(false);
     let service = body.get("service").and_then(Value::as_str).map(str::to_string);
+    let paying = pay_with(body, ctx, user)?;
+    let signed_in = customer_of(user).is_some();
     let view = with_retry(|| async {
         let mut tx = k.db.tenant_tx(ctx.tenant).await?;
         let st = open_page(&mut tx, ctx.tenant).await?;
+        // A signed-in client books as the customer ERP knows by the address they signed in with.
+        let customer = match customer_of(user) {
+            Some(u) => {
+                let company = booking::company_for(&mut tx, ctx.tenant, &Doc::new()).await?;
+                booking::signed_in_customer(k, u, &mut tx, company).await?
+            }
+            None => None,
+        };
         let svc = bookable(&mut tx, ctx.tenant, service.as_deref()).await?;
         if let Some((_, count)) = &repeat {
             let most = guest_repeats(&svc);
@@ -394,6 +475,7 @@ async fn book(k: &Kernel, ctx: &Ctx, body: &Map<String, Value>) -> Result<(u16, 
             "guest_language": language,
             "notes": notes,
             "answers": rows,
+            "customer": customer.map(|c| c.to_string()),
         }));
         let doc = k.insert_tx(ctx, &mut tx, "Booking", input).await.map_err(crate::setup::as_location)?;
         let series = match &repeat {
@@ -407,10 +489,19 @@ async fn book(k: &Kernel, ctx: &Ctx, body: &Map<String, Value>) -> Result<(u16, 
             }
         }
         // As saved, with what its hooks added (a deposit asked for).
-        let doc = k.get_tx(ctx, &mut tx, "Booking", doc_id(&doc)?, false).await?;
+        let mut doc = k.get_tx(ctx, &mut tx, "Booking", doc_id(&doc)?, false).await?;
+        // Paid at once from what the client holds; a refusal refuses the booking (nothing of it is kept).
+        if let Some((what, payer)) = &paying {
+            let deposits = ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE);
+            if deposits && crate::payments::deposit_terms(&mut tx, ctx.tenant, &doc).await?.is_some() {
+                return Err(Error::invalid("this service takes a deposit: pay it on the booking's page"));
+            }
+            pay_in(k, payer, &mut tx, &doc, what).await?;
+            doc = k.get_tx(ctx, &mut tx, "Booking", doc_id(&doc)?, false).await?;
+        }
         let token = token::mint(&mut tx, ctx.tenant, doc_id(&doc)?).await?;
         let root = settings::site_root(&mut tx, ctx.tenant).await?;
-        let view = guest_view(k, ctx, &mut tx, &doc, &st, &root, &token).await?;
+        let view = guest_view(k, ctx, &mut tx, &doc, &st, &root, &token, signed_in).await?;
         tx.commit().await?;
         let later: Vec<Value> = series.as_ref().and_then(|s| s["booked"].as_array().cloned()).unwrap_or_default();
         Ok(json!({"booking": view, "token": token, "later": later}))
@@ -427,8 +518,8 @@ async fn by_token(k: &Kernel, ctx: &Ctx, tx: &mut Tx, tok: &str, lock: bool) -> 
     Ok((st, b))
 }
 
-/// What a guest sees of their booking.
-async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, root: &str, tok: &str) -> Result<Value> {
+/// What a guest sees of their booking. `signed_in`: the request is a signed-in client's, who may pay with a package.
+async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, root: &str, tok: &str, signed_in: bool) -> Result<Value> {
     let tz = notify::guest_zone(b, ctx);
     let now = Utc::now();
     let status = s(b, "status").unwrap_or_default();
@@ -457,6 +548,11 @@ async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, 
         None => st.clone(),
     };
     let (cancel_until, move_until) = (start - st.cancel_window, start - st.reschedule_window);
+    let gift_cards: bool = sqlx::query_scalar("select gift_card_kind is not null from e_booking_settings where tenant_id = $1 limit 1")
+        .bind(ctx.tenant)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false);
     let place = match id(b, "booking_location") {
         Some(l) => {
             sqlx::query_as::<_, (Uuid, String, Option<String>)>("select id, location_name, address from e_booking_location where tenant_id = $1 and id = $2")
@@ -485,6 +581,11 @@ async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, 
         "guest": {"name": b.get("guest_name"), "email": b.get("guest_email"), "phone": b.get("guest_phone")},
         "answers": rows(b, "answers").iter().map(|r| json!({"question": r.get("question"), "answer": r.get("answer")})).collect::<Vec<_>>(),
         "amount": money(d(b, "amount")),
+        // Paid from the client's package (S3-9), how many of its units, and what the page offers to pay with.
+        "paid_from": id(b, "paid_from").is_some(),
+        "paid_units": b.get("paid_units").cloned().unwrap_or(Value::Null),
+        "gift_cards": gift_cards,
+        "signed_in": signed_in,
         "cancellation_reason": b.get("cancellation_reason"),
         "waitlist_position": position,
         "can_cancel": status == "Waitlisted" || (active && now <= cancel_until),
@@ -500,11 +601,11 @@ async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, 
 }
 
 /// `GET /manage/{token}`.
-async fn manage(k: &Kernel, ctx: &Ctx, tok: &str) -> Result<Value> {
+async fn manage(k: &Kernel, ctx: &Ctx, user: Option<&Ctx>, tok: &str) -> Result<Value> {
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
     let (st, b) = by_token(k, ctx, &mut tx, tok, false).await?;
     let root = settings::site_root(&mut tx, ctx.tenant).await?;
-    let view = guest_view(k, ctx, &mut tx, &b, &st, &root, tok).await?;
+    let view = guest_view(k, ctx, &mut tx, &b, &st, &root, tok, customer_of(user).is_some()).await?;
     tx.commit().await?;
     Ok(json!({"booking": view}))
 }
@@ -531,7 +632,7 @@ enum Change {
 }
 
 /// `POST /manage/{token}/cancel {reason?}` and `/reschedule {start_time, staff?, seats?}`.
-async fn change(k: &Kernel, ctx: &Ctx, tok: &str, what: Change) -> Result<Value> {
+async fn change(k: &Kernel, ctx: &Ctx, user: Option<&Ctx>, tok: &str, what: Change) -> Result<Value> {
     with_retry(|| async {
         let mut tx = k.db.tenant_tx(ctx.tenant).await?;
         let (st, b) = by_token(k, ctx, &mut tx, tok, true).await?;
@@ -540,7 +641,7 @@ async fn change(k: &Kernel, ctx: &Ctx, tok: &str, what: Change) -> Result<Value>
             Change::Move(m) => booking::reschedule(k, ctx, &mut tx, &b, m, true).await?,
         };
         let root = settings::site_root(&mut tx, ctx.tenant).await?;
-        let view = guest_view(k, ctx, &mut tx, &after, &st, &root, tok).await?;
+        let view = guest_view(k, ctx, &mut tx, &after, &st, &root, tok, customer_of(user).is_some()).await?;
         tx.commit().await?;
         Ok(json!({"booking": view}))
     })

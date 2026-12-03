@@ -1,0 +1,19 @@
+package: bookings_memberships
+version: 0.1.0
+label: Booking Memberships
+description: "Services only members may book, and a member price, by what a client's subscription of Finance gives them."
+depends: [bookings, finance]
+field_prefix: bmem_
+# Finance's operation it asks through the platform's gate (src/memberships.rs), at the version it was built for.
+uses:
+  - {capability: finance.subscription_access.holds, version: "^0.3"}
+
+overlays:
+  - entity: BookingService
+    ops:
+      - {op: add_field, column: true, field: {name: bmem_access, type: link, to: SubscriptionAccess, label: Membership, description: "What a member's subscription gives: holders are this service's members"}}
+      - {op: add_field, column: true, field: {name: bmem_members_only, type: check, label: Members Only, description: "Only members book it"}}
+      - {op: add_field, column: true, field: {name: bmem_member_rate, type: currency, min: "0", label: Member Price, description: "What a member pays instead of the price. Empty: the price"}}
+  - entity: BookingSettings
+    ops:
+      - {op: add_field, column: true, field: {name: bmem_join_url, type: data, max_length: 500, label: Where Clients Become Members, description: "The store's page of the plan; shown to someone refused a members-only service"}}

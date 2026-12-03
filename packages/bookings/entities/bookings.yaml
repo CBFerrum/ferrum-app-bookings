@@ -26,6 +26,7 @@
     - {name: calendar, type: data, max_length: 64, label: Business Calendar, description: "A working calendar (Admin, Calendars): nobody is booked outside its open time, so its holidays close every service. Empty: staff hours alone decide"}
     - {name: signing_secret, type: secret, label: Link Signing Secret, description: "HMAC key signing staff calendar feed links; created on first use. Replacing it retires every feed link handed out"}
     - {name: brand, type: link, to: Brand, description: "The workspace's brand the booking page wears (its logo, typeface, colours and footer); empty: the one its address gives"}
+    - {name: gift_card_kind, type: link, to: StoredValueKind, label: Gift Cards, description: "The kind of stored value whose cards guests may pay bookings with. Empty: no gift cards"}
   actions:
     - name: allow_embedding
       label: Allow Embedding
@@ -39,7 +40,7 @@
         completion: "The workspace's Embedding for the booking page (bookings/book) names exactly these sites, committed with this receipt; its next answer lets them show it in a frame"
         agent: {money: false, destructive: false, decides: true}
   form:
-    - {label: Booking Page, fields: [public_page, approval_required, company, brand, min_notice_minutes, max_advance_days, slot_interval_minutes]}
+    - {label: Booking Page, fields: [public_page, approval_required, company, brand, gift_card_kind, min_notice_minutes, max_advance_days, slot_interval_minutes]}
     - {label: Guest Self-Service, fields: [cancellation_window_hours, reschedule_window_hours, reminders, remind_staff]}
     - {label: Opening Days, fields: [calendar]}
     - {label: Links, collapsible: true, fields: [public_url, manage_page_url, signing_secret]}
@@ -363,6 +364,10 @@
     - {name: rate, type: currency, read_only: true, description: "Price per seat when booked"}
     - {name: amount, type: currency, read_only: true, in_list: true}
     - {name: sales_invoice, type: link, to: SalesInvoice, read_only: true, on_delete: set_null, no_copy: true}
+    - {name: paid_from, type: link, to: StoredValueAccount, read_only: true, no_copy: true, label: Paid From, description: "The client's package or account this booking was paid from"}
+    - {name: paid_units, type: decimal, read_only: true, no_copy: true, label: Units Used}
+    - {name: paid_entry, type: data, max_length: 36, read_only: true, hidden: true, no_copy: true, description: "The stored value operation, for a person's reverse"}
+    - {name: paid_back, type: check, read_only: true, no_copy: true, label: Given Back, description: "The units or money went back onto the account when the booking was cancelled in time"}
     - {name: cancellation_reason, type: text, read_only: true, no_copy: true}
     - {name: scheduled_at, type: datetime, read_only: true, no_copy: true, description: "When the current time was booked or last moved"}
     - {name: confirmed_at, type: datetime, read_only: true, no_copy: true}
@@ -489,11 +494,44 @@
         returns: {type: object, properties: {cancelled: {type: array}}}
         completion: "This booking and the later active ones of its series are Cancelled, each as the guest's cancellation (a paid deposit settled by the service's terms), committed with this receipt; freed class seats go to the waitlist; each guest is told once by the next upkeep round"
         agent: {money: false, destructive: true, decides: false}
+    - name: package_options
+      label: Packages That Can Pay It
+      permission: write
+      hidden: true
+      condition: "(doc.status == 'Confirmed' || doc.status == 'Pending') && doc.paid_from == null"
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {accounts: {type: array, items: {type: object, properties: {account: {type: string}, kind_name: {type: string}, shown: {type: string}, can_pay: {type: string}, unit_name: {type: ["string", "null"]}, expires_on: {type: ["string", "null"]}}}}}}
+        completion: "The booking has its submitted invoice, and the accounts its customer holds that can pay it now are listed, earliest expiring first; nothing is paid"
+        agent: {money: false, destructive: false, decides: false}
+    - name: pay_from_package
+      label: Pay From a Package
+      permission: write
+      condition: "(doc.status == 'Confirmed' || doc.status == 'Pending') && doc.paid_from == null"
+      params:
+        - {name: account, type: link, to: StoredValueAccount, label: Package, required: true}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {payment: {type: string}, amount: {type: string}, units: {type: ["string", "null"]}, balance: {type: string}}}
+        completion: "The booking's invoice is paid from that account, which its customer holds, once, committed with this receipt"
+        agent: {money: true, destructive: false, decides: false}
+    - name: pay_with_gift_card
+      label: Pay With a Gift Card
+      permission: write
+      condition: "doc.status == 'Confirmed' || doc.status == 'Pending'"
+      params:
+        - {name: code, type: data, label: Code, required: true, secret: true}
+        - {name: pin, type: data, label: PIN, secret: true}
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {payment: {type: string}, amount: {type: string}, balance: {type: string}, still_owed: {type: string}}}
+        completion: "The card pays what the booking's invoice owes, up to its balance, once, committed with this receipt; what is still owed is answered"
+        agent: {money: true, destructive: false, decides: false}
   form:
     - {label: Booking, fields: [service, service_name, staff, staff_name, start_time, end_time, seats, status, source, join_waitlist, resource, booking_location]}
     - {label: Guest, fields: [customer, guest_name, guest_email, guest_phone, guest_time_zone, guest_language, notes]}
     - {label: Intake Answers, collapsible: true, fields: [answers]}
     - {label: Location, collapsible: true, fields: [location_type, location]}
-    - {label: Billing, collapsible: true, fields: [company, item, rate, amount, sales_invoice]}
+    - {label: Billing, collapsible: true, fields: [company, item, rate, amount, sales_invoice, paid_from, paid_units, paid_back]}
     - {label: History, collapsible: true, fields: [cancellation_reason, cancelled_by, scheduled_at, confirmed_at, cancelled_at, completed_at, outside_clash, outside_clash_since, outside_clash_kept, closed_clash]}
   list: {columns: [number, start_time, service_name, staff_name, guest_name, seats, status, outside_clash], sort: start_time desc}

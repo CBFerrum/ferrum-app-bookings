@@ -14,7 +14,7 @@
 use crate::{doc_id, time};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use ferrum_domain::util::{d, elevated, get, id, money, rows, s, set, sys};
+use ferrum_domain::util::{d, elevated, id, money, s, set, sys};
 use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::outbox::{self, Event};
 use ferrum_kernel::{Ctx, Doc, DocHook, Error, EventSink, HookCtx, Kernel, Result, Tx};
@@ -32,7 +32,7 @@ pub(crate) const REFUND: &str = "payments.payment_intent.refund";
 /// Who claims Payments' events here (`outbox::first_time`).
 const CONSUMER: &str = "bookings.deposits";
 /// A payment still open to the payer, or being taken.
-const LIVE: [&str; 4] = ["Open", "Awaiting Payer", "Processing", "Authorized"];
+pub(crate) const LIVE: [&str; 4] = ["Open", "Awaiting Payer", "Processing", "Authorized"];
 /// A payment that took nothing and never will.
 const ENDED: [&str; 3] = ["Voided", "Expired", "Failed"];
 
@@ -48,7 +48,7 @@ fn made(result: &Value, field: &str) -> Result<Uuid> {
 
 /// The share of the price a new booking takes as a deposit, and the payment account it is paid
 /// through: for guests' bookings of paid services that take one, where an account is set.
-async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(Decimal, Uuid)>> {
+pub(crate) async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(Decimal, Uuid)>> {
     if s(doc, "source") != Some("Public") || d(doc, "amount") <= Decimal::ZERO {
         return Ok(None);
     }
@@ -190,7 +190,7 @@ async fn settle_with(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, all_back: bo
     let mut v = Doc::new();
     set(&mut v, "bpay_kept", money(keep));
     if keep < total {
-        let note = credit(k, ctx, tx, &engine, &inv, (total - keep) / total).await?;
+        let note = crate::booking::credit(k, ctx, tx, &engine, &inv, (total - keep) / total).await?;
         let owed_back = (-d(&note, "outstanding_amount")).max(Decimal::ZERO).min(deposit);
         if owed_back > Decimal::ZERO {
             let number = s(doc, "number").unwrap_or_default();
@@ -224,31 +224,6 @@ async fn cancel_unpaid(k: &Kernel, engine: &Ctx, tx: &mut Tx, invoice: Uuid) -> 
         k.cancel_tx(engine, tx, "SalesInvoice", invoice, None).await?;
     }
     Ok(())
-}
-
-/// A submitted credit note against `inv` for `share` of it: its lines at that share of their price.
-async fn credit(k: &Kernel, ctx: &Ctx, tx: &mut Tx, actor: &Ctx, inv: &Doc, share: Decimal) -> Result<Doc> {
-    let mut input = Doc::new();
-    for f in ["company", "customer", "currency", "conversion_rate", "price_list", "tax_template", "customer_address", "cost_center"] {
-        if let Some(v) = inv.get(f).filter(|v| !v.is_null()) {
-            input.insert(f.to_string(), v.clone());
-        }
-    }
-    set(&mut input, "is_return", true);
-    set(&mut input, "return_against", s(inv, "id").unwrap_or_default());
-    set(&mut input, "remarks", format!("Booking cancelled: credit of {}", s(inv, "number").unwrap_or_default()));
-    let lines: Vec<Value> = rows(inv, "items")
-        .iter()
-        .map(|l| {
-            json!({"item": l.get("item"), "qty": money(-d(l, "qty")), "price_list_rate": money((d(l, "price_list_rate") * share).round_dp(2)),
-                   "discount_percent": "0", "description": l.get("description")})
-        })
-        .collect();
-    set(&mut input, "items", Value::Array(lines));
-    let draft = k.insert_tx(actor, tx, "SalesInvoice", input).await?;
-    let note = id(&draft, "id").ok_or_else(|| Error::internal("credit note without id"))?;
-    k.submit_tx(actor, tx, "SalesInvoice", note, None).await?;
-    get(k, &sys(ctx), tx, "SalesInvoice", note).await
 }
 
 /// Brings one booking in step with its deposit's payment as it reads now (locked, in `tx`): taken,

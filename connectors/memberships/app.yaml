@@ -1,0 +1,16 @@
+# Bookings' connector with Finance: services for members only, and a member price, by what a client's
+# subscription gives them. Offered where both are installed.
+id: bookings-memberships
+name: Booking Memberships
+version: 0.1.0
+publisher: cbferrum
+summary: Services for members only, and a member price
+categories: [sales]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-bookings
+support: https://github.com/CBFerrum/ferrum-app-bookings/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {bookings: ">=0.18", finance: ">=0.14"}
+packages: [bookings_memberships]
+uninstall: ask
