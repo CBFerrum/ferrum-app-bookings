@@ -3612,3 +3612,65 @@ fn without_comms_booking_works_without_outside_busy() {
         assert!(event_of(&t, uid(&b)).await.is_empty(), "no event written");
     });
 }
+
+#[test]
+fn every_guest_notice_goes_by_text_when_the_guest_gave_a_number() {
+    run(every_guest_notice_by_text());
+}
+
+/// S2-B1-rest: a guest who gave a number gets each notice by text too (confirmed, moved, cancelled), once each under
+/// the notice's claim; a guest who gave none gets the e-mail alone.
+async fn every_guest_notice_by_text() {
+    ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
+    let t = boot("notices", &["telecom", "comms", "bookings_comms"]).await;
+    let a = t.admin.clone();
+    ferrum_app_telecom::maintenance(&t.k, t.tenant).await.expect("Telecom's upkeep");
+    run_jobs(&t.k).await;
+    let text_on = || async { t.k.message_channels(&a).await.unwrap().iter().any(|c| c["kind"] == "text" && c["enabled"] == true) };
+    if !text_on().await {
+        let account = t.k.list(&a, "TelecomAccount", &Default::default()).await.expect("accounts").rows.first().cloned().expect("Telecom's account");
+        let screen = at_screen(&t.k, &a).await;
+        t.k.run_action(&screen, "TelecomAccount", uid(&account), "connect_channels", json!({"kinds": "text"})).await.expect("connected");
+        run_jobs(&t.k).await;
+    }
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": "noor@notices.test", "time_zone": "Asia/Kolkata", "working_hours": every})).await;
+    let svc = uid(&t.insert(&a, "BookingService", json!({"service_name": "Visit", "duration_minutes": 60, "staff": [{"staff": sid(&staff)}]})).await);
+    let book = |hhmm: &'static str, extra: Value| {
+        let t = &t;
+        async move {
+            let mut body = json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "Ravi Kumar", "email": "ravi@example.test"});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                body[k] = v;
+            }
+            let v = t.book(body).await.expect("booked");
+            uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await)
+        }
+    };
+    let texts = "select template || '/' || state from message_send where tenant_id = $1 and channel = 'text' and record_id = $2 order by created_at";
+    let with_number = book("10:00", json!({"phone": "+91 98200 12345"})).await;
+    let without = book("12:00", json!({"email": "mira@example.test"})).await;
+    for _ in 0..2 {
+        t.maintain(Utc::now()).await;
+    }
+    t.act(&a, "Booking", with_number, "reschedule", json!({"start_time": rfc(local(ist, day, "11:00"))})).await;
+    for _ in 0..2 {
+        t.maintain(Utc::now()).await;
+    }
+    t.act(&a, "Booking", with_number, "cancel_booking", json!({})).await;
+    for _ in 0..2 {
+        t.maintain(Utc::now()).await;
+    }
+    assert_eq!(
+        t.texts(texts, Some(with_number)).await,
+        ["bookings.guest_confirmed/queued", "bookings.guest_rescheduled/queued", "bookings.guest_cancelled/queued"],
+        "one text for each notice, however often upkeep runs"
+    );
+    assert!(t.texts(texts, Some(without)).await.is_empty(), "no number, no text");
+    let claims = "select channel from bookings_notice where tenant_id = $1 and booking_id = $2 and kind = 'change' order by key";
+    assert!(t.texts(claims, Some(with_number)).await.iter().all(|c| c.starts_with("email+text")), "{:?}", t.texts(claims, Some(with_number)).await);
+}
