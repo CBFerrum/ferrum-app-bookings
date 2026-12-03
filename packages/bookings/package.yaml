@@ -1,5 +1,5 @@
 package: bookings
-version: 0.1.0
+version: 0.1.1
 label: Bookings
 description: "Appointment scheduling: services, staff and resources, availability, a public booking page, reminders, reschedules and paid bookings"
 depends: [core, selling, accounting]
