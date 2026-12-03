@@ -1,0 +1,16 @@
+# Bookings' connector with Mail, Chat and Calendar (Comms): video meetings, guest mail with its invitation, staff
+# calendars. Offered where both are installed.
+id: bookings-comms
+name: Bookings with Mail and Calendar
+version: 0.1.0
+publisher: cbferrum
+summary: Video meetings for bookings, guest mail with its calendar invitation, and staff calendars kept in step
+categories: [sales]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-bookings
+support: https://github.com/CBFerrum/ferrum-app-bookings/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {bookings: ">=0.18", comms: ">=0.36"}
+packages: [bookings_comms]
+uninstall: ask

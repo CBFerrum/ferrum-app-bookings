@@ -1,0 +1,21 @@
+package: bookings_forms
+version: 0.1.0
+label: Bookings and Forms
+description: "A guest whose booking was completed is asked for feedback by a Forms survey, once, and the score is kept on the booking."
+depends: [bookings, forms]
+field_prefix: bfo_
+uses:
+  - {capability: forms.form.send_survey, version: "^0.2"}
+
+overlays:
+  - entity: BookingSettings
+    ops:
+      - {op: add_field, column: true, field: {name: bfo_feedback_form, type: link, to: Form, label: Feedback Form, description: "The published survey (Forms) a guest is asked to answer when their booking is completed. Empty: nobody is asked"}}
+  - entity: BookingService
+    ops:
+      - {op: add_field, column: true, field: {name: bfo_feedback_form, type: link, to: Form, label: Feedback Form, description: "For this service, instead of Booking Settings' form"}}
+  - entity: Booking
+    ops:
+      - {op: add_field, column: true, field: {name: bfo_score, type: decimal, read_only: true, no_copy: true, label: Feedback Score, description: "The score of the survey the guest answered"}}
+      - {op: add_field, column: true, field: {name: bfo_metric, type: data, max_length: 10, read_only: true, no_copy: true, label: Feedback Metric, description: "NPS, CSAT or CES"}}
+      - {op: add_field, column: true, field: {name: bfo_revision, type: int, read_only: true, hidden: true, no_copy: true}}

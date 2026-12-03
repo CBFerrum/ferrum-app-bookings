@@ -14,13 +14,14 @@
 
 mod booking;
 mod calendar;
+mod calendar_sync;
 mod departures;
 pub mod engine;
+mod feedback;
 mod ics;
 mod keys;
 mod memberships;
 mod notify;
-mod outside;
 mod packages;
 mod payments;
 mod reports;
@@ -73,8 +74,16 @@ pub fn register(hooks: &mut HookRegistry) {
         .add_site("bookings", site)
         .add_event_sink(Arc::new(departures::Departures))
         // Payments' events about deposits (the sink itself looks only where Booking Deposits is installed).
-        .add_event_sink(Arc::new(payments::DepositEvents));
+        .add_event_sink(Arc::new(payments::DepositEvents))
+        // Comms' word that a person's busy times changed (the sink looks only where `bookings_comms` is installed).
+        .add_event_sink(Arc::new(calendar_sync::BusyChanged))
+        // Forms' word that a booking's survey was answered (only where `bookings_forms` adds the score's fields).
+        .add_event_sink(Arc::new(feedback::Score));
     // The connector with Payments: only where Booking Deposits is installed.
+    // The connector with Forms: a survey when a booking is completed.
+    hooks.scoped(&[feedback::PACKAGE.to_string()], |h| {
+        h.register("Booking", Arc::new(feedback::Feedback));
+    });
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
         h.register("Booking", Arc::new(payments::BookingHook));
     });
@@ -117,6 +126,13 @@ pub async fn give_back(k: &Kernel, tenant: Uuid, booking: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// The manifest of the connector app with Mail, Chat and Calendar (`connectors/comms/app.yaml`): its package is
+/// `bookings_comms` (meetings, guest mail, staff calendars), its code this crate's.
+pub const COMMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/comms/app.yaml");
+
+/// The manifest of the connector app with Forms (`connectors/forms/app.yaml`): its package is `bookings_forms`.
+pub const FORMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/forms/app.yaml");
+
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
     vec![Arc::new(reports::BookingReports)]
@@ -141,8 +157,8 @@ pub async fn maintenance_at(k: &Kernel, tenant: Uuid, now: Instant) -> Result<()
             first_error.get_or_insert(e);
         }
     }
-    if let Err(e) = outside::read_due(k, tenant, schema, now).await {
-        tracing::warn!(%tenant, "outside calendars: {e}");
+    if let Err(e) = calendar_sync::read_due(k, tenant, schema, now).await {
+        tracing::warn!(%tenant, "staff calendars: {e}");
         first_error.get_or_insert(e);
     }
     first_error.map_or(Ok(()), Err)
@@ -190,6 +206,8 @@ mod tests {
         all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
         // Booking Memberships ask ERP's Finance.
         all.extend(ferrum_finance::packages().expect("Finance's packages"));
+        all.extend(ferrum_app_comms::packages().expect("Comms' packages"));
+        all.extend(ferrum_app_forms::packages().expect("Forms' packages"));
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "payments".into(), payments::PACKAGE.into()], &[], 1)
@@ -200,6 +218,23 @@ mod tests {
             catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(uses, [(payments::CREATE, "^0.1"), (payments::VOID, "^0.1"), (payments::REFUND, "^0.1")]);
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
+        assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
+        assert!(super::FORMS_CONNECTOR_MANIFEST.contains("packages: [bookings_forms]"));
+        let comms: Vec<&str> = catalog.package(crate::video::PACKAGE).unwrap().manifest.uses.iter().map(|u| u.capability.as_str()).collect();
+        assert_eq!(
+            comms,
+            [
+                crate::video::OPEN,
+                crate::video::RESCHEDULE,
+                crate::video::GUEST_LINK,
+                crate::video::END,
+                "comms.communication.create",
+                "comms.calendar.list",
+                "comms.calendar.busy",
+                "comms.calendar_event.create",
+                "comms.calendar_event.update"
+            ]
+        );
         // What it asks of ERP, too.
         let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(

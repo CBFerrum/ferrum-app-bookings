@@ -16,6 +16,7 @@ use crate::{Instant, int, obj, time, token, when};
 use chrono::{Duration, Utc};
 use chrono_tz::Tz;
 use ferrum_domain::util::{id, s};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::messages::{self, Message, Recipient};
 use ferrum_kernel::{Ctx, Doc, Error, Kernel, Result, Tx, with_retry};
 use ferrum_meta::Schema;
@@ -81,7 +82,7 @@ pub fn change_messages(status: &str, last_change: &str, first: bool) -> (Option<
 }
 
 pub fn mail_installed(ctx: &Ctx) -> bool {
-    ctx.schema.packages.iter().any(|p| p == "comms") && ctx.schema.entity("Communication").is_some()
+    ctx.schema.packages.iter().any(|p| p == crate::video::PACKAGE)
 }
 
 /// Inserts the claim row; `false` when this notification was already claimed.
@@ -173,16 +174,9 @@ fn deposit_text(deposit: &Value) -> String {
     format!("{amount} {}", deposit["currency"].as_str().unwrap_or_default()).trim().to_string()
 }
 
-/// Emails the guest with a fresh self-service link: through the Mail app when it is installed
-/// (with a calendar invitation for confirmations, moves and cancellations), otherwise through the
-/// server's own mailer (the invitation is a link in the email). `false` when there is no way to
-/// send, or no usable address.
-async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings) -> Result<bool> {
-    let Some(to) = s(b, "guest_email") else { return Ok(false) };
-    let via_mail_app = mail_installed(ctx);
-    if !via_mail_app && k.mailer.is_none() {
-        return Ok(false);
-    }
+/// The template and values of a guest notice of `kind`, the same for its e-mail and its text: a fresh self-service
+/// link, the times in the guest's zone, and what a deposit asks.
+async fn guest_values(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings) -> Result<(&'static str, Value)> {
     // The links leave the workspace: absolute, through the operator's link host when there is one.
     let st = &st.clone().reached(k, ctx.tenant).await;
     let bid = id(b, "id").ok_or_else(|| Error::internal("booking without id"))?;
@@ -208,6 +202,21 @@ async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, s
             json!(deposit["pay_by"].as_str().and_then(|t| ferrum_kernel::value::parse_datetime(t).ok()).map(|t| when(t, tz)).unwrap_or_default());
         values["pay_link"] = json!(if payable { manage.as_str() } else { "" });
     }
+    Ok((template, values))
+}
+
+/// Emails the guest with a fresh self-service link: through the Mail app when it is installed
+/// (with a calendar invitation for confirmations, moves and cancellations), otherwise through the
+/// server's own mailer (the invitation is a link in the email). `false` when there is no way to
+/// send, or no usable address.
+async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings, claim: (&str, &str)) -> Result<bool> {
+    let Some(to) = s(b, "guest_email") else { return Ok(false) };
+    let via_mail_app = mail_installed(ctx);
+    if !via_mail_app && k.mailer.is_none() {
+        return Ok(false);
+    }
+    let bid = id(b, "id").ok_or_else(|| Error::internal("booking without id"))?;
+    let (template, values) = guest_values(k, ctx, tx, b, kind, st).await?;
     let m = Message {
         template: template.into(),
         entity: Some("Booking".into()),
@@ -265,29 +274,23 @@ async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, s
         "reference_entity": "Booking",
         "reference_id": bid.to_string(),
         "ics": invite,
+        "seen": true,
     }));
-    k.insert_tx(ctx, tx, "Communication", mail).await?;
+    // Comms' own create, through the gate, once per notice (the key is the notice's claim).
+    let create = Invocation::new("comms.communication.create", json!({"values": mail})).key(format!("booking-mail:{bid}:{}:{}", claim.0, claim.1));
+    k.call_tx(&crate::keys::handle(k)?, ctx, tx, &create).await?;
     Ok(true)
 }
 
-/// Texts the guest their reminder when they gave a number, through the platform's text channel (the Telecom app or a
+/// Texts the guest a notice of `kind` when they gave a number, through the platform's text channel (the Telecom app or a
 /// provider the workspace connected; the platform keeps consent, opt-outs, quiet hours and limits). `false` when the guest
 /// gave no number or nothing could take it.
-async fn text_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings) -> Result<bool> {
+async fn text_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings) -> Result<bool> {
     let Some(phone) = s(b, "guest_phone").map(str::trim).filter(|p| !p.is_empty()) else { return Ok(false) };
-    let st = &st.clone().reached(k, ctx.tenant).await;
     let bid = id(b, "id").ok_or_else(|| Error::internal("booking without id"))?;
-    let root = settings::site_root(tx, ctx.tenant).await?;
-    let token = token::mint(tx, ctx.tenant, bid).await?;
-    let tz = guest_zone(b, ctx);
-    let values = json!({
-        "when": time(b, "start_time").map(|t| when(t, tz)).unwrap_or_default(),
-        "until": time(b, "end_time").map(|t| t.with_timezone(&tz).format("%H:%M").to_string()).unwrap_or_default(),
-        "manage_link": st.manage_link(&root, &token),
-        "calendar_link": st.absolute(&format!("{root}/manage/{token}/booking.ics")),
-    });
+    let (template, values) = guest_values(k, ctx, tx, b, kind, st).await?;
     let m = Message {
-        template: template_for(Guest::Reminder, false).into(),
+        template: template.into(),
         entity: Some("Booking".into()),
         record: Some(bid),
         to: vec![Recipient {
@@ -385,10 +388,14 @@ async fn change_one(k: &Kernel, ctx: &Ctx, bid: Uuid) -> Result<usize> {
         let st = settings::load(&mut tx, ctx.tenant).await?;
         let (guest, staff) = change_messages(s(&b, "status").unwrap_or_default(), s(&b, "last_change").unwrap_or_default(), notified == 0);
         let mut channels = Vec::new();
-        if let Some(g) = guest
-            && email_guest(k, ctx, &mut tx, &b, g, &st).await?
-        {
-            channels.push("email");
+        if let Some(g) = guest {
+            if email_guest(k, ctx, &mut tx, &b, g, &st, ("change", &key)).await? {
+                channels.push("email");
+            }
+            // By text too, under the same claim, where the guest gave a number.
+            if text_guest(k, ctx, &mut tx, &b, g, &st).await? {
+                channels.push("text");
+            }
         }
         if let Some(n) = staff
             && tell_staff(k, ctx, &mut tx, &b, n).await?
@@ -426,10 +433,10 @@ async fn remind_one(k: &Kernel, ctx: &Ctx, bid: Uuid, start: Instant, due: &[i64
     {
         // By email and by text, each where the guest gave the address, under the one claim: at most once each.
         let mut channels: Vec<&str> = Vec::new();
-        if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st).await? {
+        if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st, ("reminder", &key(nearest))).await? {
             channels.push("email");
         }
-        if text_guest(k, ctx, &mut tx, &b, &st).await? {
+        if text_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st).await? {
             channels.push("text");
         }
         set_channel(&mut tx, ctx.tenant, bid, "reminder", &key(nearest), &channels).await?;
