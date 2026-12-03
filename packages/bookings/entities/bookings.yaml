@@ -37,6 +37,7 @@
         effect: transactional_action
         returns: {type: object, properties: {page: {type: string}, origins: {type: array, items: {type: string}}}}
         completion: "The workspace's Embedding for the booking page (bookings/book) names exactly these sites, committed with this receipt; its next answer lets them show it in a frame"
+        agent: {money: false, destructive: false, decides: true}
   form:
     - {label: Booking Page, fields: [public_page, approval_required, company, brand, min_notice_minutes, max_advance_days, slot_interval_minutes]}
     - {label: Guest Self-Service, fields: [cancellation_window_hours, reschedule_window_hours, reminders, remind_staff]}
