@@ -1213,12 +1213,18 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     if payments {
         packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
     }
-    packages.extend(
-        ferrum_app_bookings::packages()
-            .expect("app packages")
-            .into_iter()
-            .filter(|p| (payments || p.name() != "bookings_payments") && (forms || p.name() != "bookings_forms")),
-    );
+    let mut ours: Vec<_> = ferrum_app_bookings::packages()
+        .expect("app packages")
+        .into_iter()
+        .filter(|p| (payments || p.name() != "bookings_payments") && (forms || p.name() != "bookings_forms"))
+        .collect();
+    // A Booking Deposits that may not ask Payments for a payment: the gate answers that it is unavailable.
+    if extra.contains(&"no_payment_use") {
+        for p in ours.iter_mut().filter(|p| p.name() == "bookings_payments") {
+            p.manifest.uses.retain(|u| u.capability != "payments.payment_intent.create");
+        }
+    }
+    packages.extend(ours);
     // "comms_app" is the real Mail, Chat and Calendar app (for the meetings it makes); otherwise the stand-in.
     let real_comms = extra.contains(&"comms_app");
     if real_comms {
@@ -3832,5 +3838,107 @@ fn without_the_forms_connector_completing_is_as_before() {
         t.act(&a, "Booking", b, "complete", json!({})).await;
         assert_eq!(t.get("Booking", b).await["status"], json!("Completed"));
         assert!(invitations(&t, b).await.is_empty());
+    });
+}
+
+// ───────────── M3-rest ─────────────
+
+/// A spa taking 50% deposits through a manual Payments account (`account` set on the settings when `with_account`):
+/// the kit, the admin at a screen, the account, the service and a cashier who marks money received.
+async fn deposit_world(slug: &str, extra: &[&str], with_account: bool) -> (T, Ctx, Uuid, Uuid, Ctx) {
+    let mut all = vec!["payments", "bookings_payments"];
+    all.extend_from_slice(extra);
+    let t = boot(slug, &all).await;
+    let stepped = |c: Ctx| Ctx { proof: ferrum_kernel::controls::Proof::Person { at: Some(Utc::now()), staff: true }, ..c };
+    let a = stepped(at_screen(&t.k, &t.admin).await);
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    let cid = uid(&t.insert(&a, "Company", json!({"company_name": format!("{slug} Spa"), "abbr": slug.to_uppercase(), "default_currency": inr["id"]})).await);
+    let bank = t.find_one("Account", json!({"account_name": "Primary Bank", "company": cid.to_string()})).await;
+    let account = uid(&t
+        .insert(
+            &a,
+            "PaymentAccount",
+            json!({"account_name": "Bank transfer", "company": cid.to_string(), "currency": inr["id"], "capture": "Automatic",
+            "clearing_account": bank["id"], "instructions": "Pay to account 12345"}),
+        )
+        .await);
+    run_jobs(&t.k).await;
+    let cashier = stepped(at_screen(&t.k, &t.user(&format!("cashier@{slug}.test"), &["Payments Manager"]).await).await);
+    let group = t.find_one("ItemGroup", json!({"group_name": "Services"})).await;
+    let nos = t.find_one("Uom", json!({"uom_name": "Nos"})).await;
+    let item = uid(&t
+        .insert(&a, "Item", json!({"item_code": "FACIAL", "item_name": "Facial", "item_group": group["id"], "stock_uom": nos["id"], "is_stock_item": false}))
+        .await);
+    let mut settings = json!({"company": cid.to_string(), "public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 30});
+    if with_account {
+        settings["bpay_payment_account"] = json!(account.to_string());
+    }
+    t.insert(&a, "BookingSettings", settings).await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let mira = t
+        .insert(&a, "BookingStaff", json!({"display_name": "Mira", "email": format!("mira@{slug}.test"), "time_zone": "Asia/Kolkata", "working_hours": every}))
+        .await;
+    let svc = uid(&t
+        .insert(
+            &a,
+            "BookingService",
+            json!({"service_name": "Facial", "duration_minutes": 60, "price": "1000", "item": item.to_string(), "location_type": "In Person",
+            "staff": [{"staff": sid(&mira)}], "bpay_deposit_percent": "50"}),
+        )
+        .await);
+    (t, a, account, svc, cashier)
+}
+
+fn deposit_body(svc: Uuid, hhmm: &str) -> Value {
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": "Guest", "email": "guest@example.test"})
+}
+
+#[test]
+fn without_payments_a_deposit_service_is_not_bookable_online() {
+    run(async {
+        let (t, _a, _account, svc, _cashier) = deposit_world("nopay", &["no_payment_use"], true).await;
+        let refused = t.site("POST", "/book", Some(deposit_body(svc, "10:00"))).await;
+        assert!(refused.is_err(), "the deposit cannot be asked for: the booking is refused, {refused:?}");
+        let none = "select count(*) from e_booking where tenant_id = $1 and $2::uuid is null";
+        assert_eq!(t.scalar(none, None).await, 0, "no booking is left");
+        assert_eq!(t.scalar("select count(*) from e_sales_invoice where tenant_id = $1 and $2::uuid is null", None).await, 0, "no invoice");
+        assert_eq!(t.scalar("select count(*) from e_payment_intent where tenant_id = $1 and $2::uuid is null", None).await, 0, "no payment");
+        // Not the same case: with no payment account named, the service books without a deposit, as the field says.
+        let (t2, _a2, _account2, svc2, _c2) = deposit_world("noacct", &[], false).await;
+        let v = t2.book(deposit_body(svc2, "10:00")).await.expect("booked");
+        assert_eq!(v["booking"]["status"], json!("Confirmed"));
+    });
+}
+
+#[test]
+fn a_ten_minute_hold_still_takes_a_deposit() {
+    run(async {
+        let (t, a, account, svc, cashier) = deposit_world("tenmin", &[], true).await;
+        {
+            // The account's provider keeps a payment page open at least half an hour.
+            let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+            sqlx::query("update e_payment_account set min_page_minutes = 30 where tenant_id = $1 and id = $2")
+                .bind(t.tenant)
+                .bind(account)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let settings = uid(&t.find_one("BookingSettings", json!({})).await);
+        t.update(&a, "BookingSettings", settings, json!({"bpay_hold_minutes": 10})).await;
+        let booked = Utc::now();
+        let v = t.book(deposit_body(svc, "10:00")).await.expect("booked");
+        let b = uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await);
+        let pi: Uuid = t.get("Booking", b).await["bpay_payment"].as_str().unwrap().parse().unwrap();
+        let p = t.get("PaymentIntent", pi).await;
+        assert!(instant(&p["expires_at"]) >= booked + Duration::minutes(30), "the page lives as long as the provider needs: {}", p["expires_at"]);
+        t.maintain(Utc::now() + Duration::minutes(11)).await;
+        assert_eq!(t.get("Booking", b).await["status"], json!("Expired"), "the booking's own hold is ten minutes");
+        t.act(&cashier, "PaymentIntent", pi, "mark_received", json!({"amount": "500", "reference": "TRF-10"})).await;
+        while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+        assert_eq!(t.get("Booking", b).await["status"], json!("Confirmed"), "paid while the page was open, its time still free: restored");
     });
 }

@@ -282,7 +282,7 @@
         effect: transactional_action
         returns: {type: object, properties: {session: {type: string, format: uuid}, cancelled: {type: array, items: {type: string, format: uuid}}}}
         completion: "The session is Cancelled and every booking and waitlist place in it is cancelled, committed with this receipt; a paid deposit comes back in full; each guest is told once by the next upkeep round"
-        agent: {money: false, destructive: true, decides: true}
+        agent: {money: true, destructive: false, decides: true}
     - name: move
       label: Move
       permission: write
@@ -405,7 +405,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, number: {type: string}, status: {type: string}}}
         completion: "The booking is Cancelled as the guest's cancellation (cancelled_by Guest, also when staff cancel for a guest who phoned: a paid deposit is settled by the service's terms), committed with this receipt; a freed class seat goes to the waitlist; the guest is told once by the next upkeep round"
-        agent: {money: false, destructive: true, decides: false}
+        agent: {money: true, destructive: false, decides: false}
     - name: cancel_by_business
       label: We Cancel It
       permission: write
@@ -417,7 +417,7 @@
         effect: transactional_action
         returns: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, cancelled_by: {type: string}}}
         completion: "The booking is Cancelled with cancelled_by Business, committed with this receipt; a paid deposit is credited and asked back in full whatever the service's terms; the guest is told once by the next upkeep round"
-        agent: {money: false, destructive: true, decides: true}
+        agent: {money: true, destructive: false, decides: true}
     - name: keep_despite_clash
       label: Keep Despite the Clash
       permission: write
@@ -487,7 +487,7 @@
         effect: transactional_action
         returns: {type: object, properties: {cancelled: {type: array}}}
         completion: "This booking and the later active ones of its series are Cancelled, each as the guest's cancellation (a paid deposit settled by the service's terms), committed with this receipt; freed class seats go to the waitlist; each guest is told once by the next upkeep round"
-        agent: {money: false, destructive: true, decides: false}
+        agent: {money: true, destructive: false, decides: false}
   form:
     - {label: Booking, fields: [service, service_name, staff, staff_name, start_time, end_time, seats, status, source, join_waitlist, resource, booking_location]}
     - {label: Guest, fields: [customer, guest_name, guest_email, guest_phone, guest_time_zone, guest_language, notes]}
