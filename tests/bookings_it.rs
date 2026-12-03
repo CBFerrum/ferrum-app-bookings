@@ -1213,13 +1213,23 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     if payments {
         packages.extend(ferrum_app_payments::packages().expect("Payments' packages"));
     }
-    packages.extend(ferrum_app_bookings::packages().expect("app packages").into_iter().filter(|p| payments || p.name() != "bookings_payments"));
+    packages.extend(
+        ferrum_app_bookings::packages()
+            .expect("app packages")
+            .into_iter()
+            .filter(|p| (payments || p.name() != "bookings_payments") && (forms || p.name() != "bookings_forms")),
+    );
     // "comms_app" is the real Mail, Chat and Calendar app (for the meetings it makes); otherwise the stand-in.
     let real_comms = extra.contains(&"comms_app");
     if real_comms {
         packages.extend(ferrum_app_comms::packages().expect("Comms' packages"));
     } else {
         packages.push(mail_stand_in());
+    }
+    // Forms, for a completed booking's survey.
+    let forms = extra.contains(&"forms");
+    if forms {
+        packages.extend(ferrum_app_forms::packages().expect("Forms' packages"));
     }
     // The Telecom app, whose simulator serves the workspace's text channel.
     let telecom = extra.contains(&"telecom");
@@ -1232,6 +1242,11 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     let erp_packages: Vec<String> = ferrum_app_erp::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
     hooks.app("erp", &[], ferrum_app_erp::register);
     hooks.own("erp", &erp_packages);
+    if forms {
+        hooks.app("forms", &[], ferrum_app_forms::register);
+        let forms_packages: Vec<String> = ferrum_app_forms::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+        hooks.own("forms", &forms_packages);
+    }
     if payments {
         hooks.app("payments", &[], ferrum_app_payments::register);
         let payments_packages: Vec<String> = ferrum_app_payments::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
@@ -3673,4 +3688,149 @@ async fn every_guest_notice_by_text() {
     assert!(t.texts(texts, Some(without)).await.is_empty(), "no number, no text");
     let claims = "select channel from bookings_notice where tenant_id = $1 and booking_id = $2 and kind = 'change' order by key";
     assert!(t.texts(claims, Some(with_number)).await.iter().all(|c| c.starts_with("email+text")), "{:?}", t.texts(claims, Some(with_number)).await);
+}
+
+// ───────────── S11-C9: feedback after a completed booking ─────────────
+
+/// A spa with Forms and `extra`, a published NPS survey named by Booking Settings, and a booking of yesterday's
+/// slot to complete (booked by staff, already started): the kit, the admin, the survey, the service and the booking.
+async fn feedback_world(slug: &str, extra: &[&str], email: Option<&str>) -> (T, Ctx, Uuid, Uuid, Uuid) {
+    let mut all = vec!["forms"];
+    all.extend_from_slice(extra);
+    let t = boot(slug, &all).await;
+    let a = t.admin.clone();
+    let form = t
+        .insert(
+            &a,
+            "Form",
+            json!({"title": "How was your visit?", "kind": "Survey", "access": "Public", "survey_metric": "NPS", "metric_question": "nps",
+        "questions": [{"key": "nps", "label": "How likely are you to recommend us?", "question_type": "nps"}]}),
+        )
+        .await;
+    t.act(&a, "Form", uid(&form), "publish", json!({})).await;
+    let with_form = extra.contains(&"bookings_forms");
+    let mut settings = json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60});
+    if with_form {
+        settings["bfo_feedback_form"] = json!(sid(&form));
+    }
+    t.insert(&a, "BookingSettings", settings).await;
+    let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "00:00", "end_time": "23:59"})).collect();
+    let staff =
+        t.insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": format!("noor@{slug}.test"), "time_zone": "UTC", "working_hours": every})).await;
+    let svc = uid(&t.insert(&a, "BookingService", json!({"service_name": "Facial", "duration_minutes": 60, "staff": [{"staff": sid(&staff)}]})).await);
+    // Started an hour ago (whole hours, on the grid): it can be completed.
+    let start = Utc::now().with_timezone(&chrono_tz::UTC).date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+        + Duration::hours((Utc::now().timestamp() / 3600 % 24) - 1);
+    let mut body = json!({"service": svc.to_string(), "start_time": rfc(start), "guest_name": "Ann Lee"});
+    if let Some(e) = email {
+        body["guest_email"] = json!(e);
+    }
+    let b = uid(&t.insert(&a, "Booking", body).await);
+    (t, a, uid(&form), svc, b)
+}
+
+/// The survey invitations about a booking.
+async fn invitations(t: &T, b: Uuid) -> Vec<Doc> {
+    t.list(&t.admin, "FormInvitation", json!([["subject_entity", "=", "Booking"], ["subject_id", "=", b.to_string()]])).await.unwrap()
+}
+
+#[test]
+fn a_completed_booking_gets_one_feedback_survey() {
+    run(async {
+        let (t, a, _form, _svc, b) = feedback_world("fbonce", &["bookings_forms"], Some("ann@example.test")).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        let inv = invitations(&t, b).await;
+        assert_eq!(inv.len(), 1, "{inv:?}");
+        assert_eq!(inv[0]["event_key"], json!(format!("feedback:{b}")));
+        t.update(&a, "Booking", b, json!({"notes": "All good"})).await;
+        assert_eq!(invitations(&t, b).await.len(), 1, "a second save of a completed booking asks nothing");
+    });
+}
+
+#[test]
+fn the_score_comes_back_by_event() {
+    run(async {
+        let (t, a, form, _svc, b) = feedback_world("fbscore", &["bookings_forms"], Some("ann@example.test")).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        // Forms' word that the guest answered 9 (its own path from the public page to this event is Forms' tested one).
+        let answered = |revision: i64, score: &str| {
+            let (t, score) = (&t, score.to_string());
+            async move {
+                let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+                let payload = json!({"form": form, "invitation": null, "response": Uuid::now_v7(), "revision": revision, "subject_entity": "Booking",
+                    "subject_id": b.to_string(), "event_key": format!("feedback:{b}"), "metric": "NPS", "metric_score": score});
+                ferrum_kernel::outbox::enqueue(&mut tx, t.tenant, "forms.survey_answered", Some("FormResponse"), None, payload).await.unwrap();
+                tx.commit().await.unwrap();
+                while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+            }
+        };
+        answered(1, "9").await;
+        let got = t.get("Booking", b).await;
+        assert_eq!((dec_of(&got["bfo_score"]), got["bfo_metric"].clone(), got["bfo_revision"].clone()), ("9".to_string(), json!("NPS"), json!(1)));
+        answered(2, "7").await;
+        assert_eq!(dec_of(&t.get("Booking", b).await["bfo_score"]), "7", "a newer answer");
+        answered(1, "10").await;
+        assert_eq!(dec_of(&t.get("Booking", b).await["bfo_score"]), "7", "an older revision changes nothing");
+    });
+}
+
+#[test]
+fn a_no_show_is_not_asked() {
+    run(async {
+        let (t, a, _form, _svc, b) = feedback_world("fbnoshow", &["bookings_forms"], Some("ann@example.test")).await;
+        t.act(&a, "Booking", b, "mark_no_show", json!({})).await;
+        assert!(invitations(&t, b).await.is_empty());
+    });
+}
+
+#[test]
+fn a_service_names_its_own_form() {
+    run(async {
+        let (t, a, form, svc, b) = feedback_world("fbown", &["bookings_forms"], Some("ann@example.test")).await;
+        let own = t
+            .insert(
+                &a,
+                "Form",
+                json!({"title": "About your facial", "kind": "Survey", "access": "Public", "survey_metric": "NPS", "metric_question": "nps",
+            "questions": [{"key": "nps", "label": "Recommend?", "question_type": "nps"}]}),
+            )
+            .await;
+        t.act(&a, "Form", uid(&own), "publish", json!({})).await;
+        t.update(&a, "BookingService", svc, json!({"bfo_feedback_form": sid(&own)})).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        let inv = invitations(&t, b).await;
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0]["form"], json!(sid(&own)), "the service's, not the settings' {form}");
+    });
+}
+
+#[test]
+fn a_refused_survey_never_stops_completion() {
+    run(async {
+        let (t, a, form, _svc, b) = feedback_world("fbrefused", &["bookings_forms"], Some("ann@example.test")).await;
+        t.act(&a, "Form", form, "close", json!({})).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        assert_eq!(t.get("Booking", b).await["status"], json!("Completed"));
+        assert!(invitations(&t, b).await.is_empty());
+    });
+}
+
+#[test]
+fn no_guest_address_no_survey() {
+    run(async {
+        let (t, a, _form, _svc, b) = feedback_world("fbnomail", &["bookings_forms"], None).await;
+        t.update(&a, "Booking", b, json!({"guest_phone": "+44 7700 900123"})).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        assert!(invitations(&t, b).await.is_empty());
+    });
+}
+
+#[test]
+fn without_the_forms_connector_completing_is_as_before() {
+    run(async {
+        let (t, a, _form, _svc, b) = feedback_world("fbbare", &[], Some("ann@example.test")).await;
+        t.act(&a, "Booking", b, "complete", json!({})).await;
+        assert_eq!(t.get("Booking", b).await["status"], json!("Completed"));
+        assert!(invitations(&t, b).await.is_empty());
+    });
 }

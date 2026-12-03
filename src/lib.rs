@@ -17,6 +17,7 @@ mod calendar;
 mod calendar_sync;
 mod departures;
 pub mod engine;
+mod feedback;
 mod ics;
 mod keys;
 mod notify;
@@ -73,8 +74,14 @@ pub fn register(hooks: &mut HookRegistry) {
         // Payments' events about deposits (the sink itself looks only where Booking Deposits is installed).
         .add_event_sink(Arc::new(payments::DepositEvents))
         // Comms' word that a person's busy times changed (the sink looks only where `bookings_comms` is installed).
-        .add_event_sink(Arc::new(calendar_sync::BusyChanged));
+        .add_event_sink(Arc::new(calendar_sync::BusyChanged))
+        // Forms' word that a booking's survey was answered (only where `bookings_forms` adds the score's fields).
+        .add_event_sink(Arc::new(feedback::Score));
     // The connector with Payments: only where Booking Deposits is installed.
+    // The connector with Forms: a survey when a booking is completed.
+    hooks.scoped(&[feedback::PACKAGE.to_string()], |h| {
+        h.register("Booking", Arc::new(feedback::Feedback));
+    });
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
         h.register("Booking", Arc::new(payments::BookingHook));
     });
@@ -87,6 +94,9 @@ pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.ya
 /// The manifest of the connector app with Mail, Chat and Calendar (`connectors/comms/app.yaml`): its package is
 /// `bookings_comms` (meetings, guest mail, staff calendars), its code this crate's.
 pub const COMMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/comms/app.yaml");
+
+/// The manifest of the connector app with Forms (`connectors/forms/app.yaml`): its package is `bookings_forms`.
+pub const FORMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/forms/app.yaml");
 
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
@@ -160,6 +170,7 @@ mod tests {
         // Booking Deposits are payments of Payments'.
         all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
         all.extend(ferrum_app_comms::packages().expect("Comms' packages"));
+        all.extend(ferrum_app_forms::packages().expect("Forms' packages"));
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "payments".into(), payments::PACKAGE.into()], &[], 1)
@@ -171,6 +182,7 @@ mod tests {
         assert_eq!(uses, [(payments::CREATE, "^0.1"), (payments::VOID, "^0.1"), (payments::REFUND, "^0.1")]);
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
+        assert!(super::FORMS_CONNECTOR_MANIFEST.contains("packages: [bookings_forms]"));
         let comms: Vec<&str> = catalog.package(crate::video::PACKAGE).unwrap().manifest.uses.iter().map(|u| u.capability.as_str()).collect();
         assert_eq!(
             comms,
