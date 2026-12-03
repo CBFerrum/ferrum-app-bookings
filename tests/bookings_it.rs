@@ -35,6 +35,11 @@ fn sid(doc: &Doc) -> String {
     doc["id"].as_str().unwrap().to_string()
 }
 
+/// A time a record holds, as an instant.
+fn instant(v: &Value) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(v.as_str().expect("a time")).expect("RFC 3339").with_timezone(&Utc)
+}
+
 fn rfc(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -49,7 +54,7 @@ fn local(tz: Tz, day: NaiveDate, hhmm: &str) -> DateTime<Utc> {
 /// this repository; its contract is its README and mail.yaml).
 fn mail_stand_in() -> ferrum_meta::Package {
     let mut files = BTreeMap::new();
-    files.insert("package.yaml".to_string(), "package: comms\nversion: 0.0.0-test\nlabel: Mail stand-in\ndepends: [core]\n".to_string());
+    files.insert("package.yaml".to_string(), "package: comms\nversion: 0.15.0\nlabel: Mail stand-in\ndepends: [core]\n".to_string());
     files.insert(
         "entities/mail.yaml".to_string(),
         r#"- name: Communication
@@ -65,6 +70,13 @@ fn mail_stand_in() -> ferrum_meta::Package {
     - {name: reference_entity, type: data}
     - {name: reference_id, type: data}
     - {name: ics, type: text, read_only: true, hidden: true}
+    - {name: seen, type: check}
+- name: RecordMeeting
+  label: Meeting of a Record
+  kind: master
+  title_field: title
+  fields:
+    - {name: title, type: data}
 "#
         .to_string(),
     );
@@ -822,7 +834,7 @@ async fn scenario() {
     t.update(&manager, "BookingSettings", settings_id, json!({"public_url": "https://erp.spa.test/", "manage_page_url": "https://spa.test/manage"})).await;
 
     // ───────────── with the Mail app: emails with invitations, approval ─────────────
-    t.k.install_packages(tenant, &["comms".to_string()]).await.expect("install mail");
+    t.k.install_packages(tenant, &["comms".to_string(), "bookings_comms".to_string()]).await.expect("install mail");
     let manager = t.reload(&manager).await;
     let asha_user = t.reload(&asha_user).await;
     t.update(&manager, "BookingSettings", settings_id, json!({"approval_required": true})).await;
@@ -1648,7 +1660,7 @@ fn wording_end_to_end() {
 
 /// Every message is a template a workspace edits; guests are written to in their language; what they typed is escaped.
 async fn wording() {
-    let t = boot("wording", &["comms"]).await;
+    let t = boot("wording", &["comms", "bookings_comms"]).await;
     let a = t.admin.clone();
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
@@ -2009,7 +2021,6 @@ fn video_meetings_end_to_end() {
 /// the guest sees, the confirmation's text and its calendar entry. Without the Mail app, without a
 /// meeting server, or with a link the service states itself, a booking is what it was.
 async fn video_meetings() {
-    use ferrum_app_comms::meetings;
     // SAFETY: the tests of this file run one at a time (`run`).
     let meeting_server = |on: bool| unsafe {
         for (var, value) in [("FERRUM_MEET_URL", "wss://meet.clinic.test"), ("FERRUM_MEET_API_URL", "http://127.0.0.1:1")] {
@@ -2021,7 +2032,7 @@ async fn video_meetings() {
         }
     };
     meeting_server(true);
-    let t = boot("clinic", &["comms_app"]).await;
+    let t = boot("clinic", &["comms_app", "bookings_comms"]).await;
     // LiveKit's key and secret as the operator gives them to Comms' vault, bound to the meeting server's hosts.
     let comms = COMMS_VAULT.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("Comms' handle");
     for (name, value) in [("meet.key", "APIclinic"), ("meet.secret", "clinic-secret")] {
@@ -2058,8 +2069,14 @@ async fn video_meetings() {
         }
     };
     let find = |b: &Doc| {
-        let (k, tenant, id) = (t.k.clone(), t.tenant, uid(b));
-        async move { meetings::find(&k, tenant, "Booking", id).await.unwrap() }
+        let (t, id) = (&t, uid(b));
+        // The booking's meeting: a record of Comms', found by the record it belongs to (open first).
+        async move {
+            let mut found =
+                t.list(&t.admin, "RecordMeeting", json!([["reference_entity", "=", "Booking"], ["reference_id", "=", id.to_string()]])).await.unwrap();
+            found.sort_by_key(|m| !m.get("ended_at").is_none_or(Value::is_null));
+            found.into_iter().next()
+        }
     };
     let guest_site = |token: String| {
         let (k, tenant) = (t.k.clone(), t.tenant);
@@ -2079,17 +2096,20 @@ async fn video_meetings() {
     // Confirmed at once: a meeting hosted by the staff member, the guest's link in the booking.
     let (view, ana) = book(consult, "10:00", "Ana").await;
     let meeting = find(&ana).await.expect("a meeting for the booking");
-    assert_eq!((meeting.host, meeting.title.as_str(), meeting.ended_at), (Some(noor_user.user), "Video Consult", None));
-    assert_eq!((meeting.starts_at, meeting.ends_at), (local(ist, day, "10:00"), local(ist, day, "11:00")));
+    assert_eq!(
+        (meeting["host"].clone(), meeting["title"].clone(), meeting["ended_at"].clone()),
+        (json!(noor_user.user.to_string()), json!("Video Consult"), Value::Null)
+    );
+    assert_eq!((instant(&meeting["starts_at"]), instant(&meeting["ends_at"])), (local(ist, day, "10:00"), local(ist, day, "11:00")));
     let link = ana["location"].as_str().expect("the link is the booking's location").to_string();
-    assert!(link.starts_with(&format!("https://clinic.test/meet/guest/clinic/m.{}.", meeting.id.simple())), "{link}");
+    assert!(link.starts_with(&format!("https://clinic.test/meet/guest/clinic/m.{}.", uid(&meeting).simple())), "{link}");
     assert_eq!(view["booking"]["location"], json!(link), "the guest sees it once booked");
     assert_eq!(t.get_pub(&format!("/manage/{}", view["token"].as_str().unwrap())).await["booking"]["location"], json!(link));
     // The early booking's meeting waited for the address: its next save gives the link.
     let other = find(&first).await.expect("its meeting was made");
-    assert!(first["location"].is_null() && other.id != meeting.id, "one meeting for each booking");
+    assert!(first["location"].is_null() && uid(&other) != uid(&meeting), "one meeting for each booking");
     let healed = t.act(&a, "Booking", uid(&first), "reschedule", json!({"start_time": rfc(local(ist, day, "16:00"))})).await;
-    assert!(healed["location"].as_str().is_some_and(|l| l.contains(&format!("/m.{}.", other.id.simple()))), "{}", healed["location"]);
+    assert!(healed["location"].as_str().is_some_and(|l| l.contains(&format!("/m.{}.", uid(&other).simple()))), "{}", healed["location"]);
     let pass = guest_site(link.rsplit('/').next().unwrap().to_string()).await.expect("the guest joins with no account");
     assert!(String::from_utf8_lossy(&pass.body).contains("Video Consult"));
     // The confirmation and its calendar entry carry it; the reminder is written from the same booking.
@@ -2102,11 +2122,12 @@ async fn video_meetings() {
     // Moved: the meeting moves and the guest's link stays the same.
     let moved = t.act(&a, "Booking", uid(&ana), "reschedule", json!({"start_time": rfc(local(ist, day, "14:00"))})).await;
     let after = find(&ana).await.unwrap();
-    assert_eq!((after.id, after.starts_at, after.ends_at), (meeting.id, local(ist, day, "14:00"), local(ist, day, "15:00")));
+    assert_eq!((uid(&after), instant(&after["starts_at"]), instant(&after["ends_at"])), (uid(&meeting), local(ist, day, "14:00"), local(ist, day, "15:00")));
     assert_eq!(moved["location"], json!(link));
     // Cancelled: the meeting is ended and the link stops working.
     t.act(&a, "Booking", uid(&ana), "cancel_booking", json!({})).await;
-    assert!(find(&ana).await.unwrap().ended_at.is_some());
+    let ended: Vec<Doc> = t.list(&t.admin, "RecordMeeting", json!([["reference_id", "=", uid(&ana).to_string()]])).await.unwrap();
+    assert!(ended.len() == 1 && !ended[0]["ended_at"].is_null(), "{ended:?}");
     assert!(guest_site(link.rsplit('/').next().unwrap().to_string()).await.is_err(), "an ended meeting admits nobody");
 
     // Waiting for approval: no meeting until it is confirmed.
@@ -2413,7 +2434,7 @@ fn class_session_actions_end_to_end() {
 /// A class session is cancelled, moved and repeated as one thing: every seat goes with it, each guest is told once,
 /// nothing lands on taken time, and a guest cancelling at the same moment is cancelled once.
 async fn class_session_actions() {
-    let t = boot("pilates", &["comms"]).await;
+    let t = boot("pilates", &["comms", "bookings_comms"]).await;
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
     let at = |hhmm: &str| local(ist, day, hhmm);
@@ -2941,7 +2962,7 @@ fn a_reminder_goes_by_text_when_the_guest_gave_a_number_end_to_end() {
 /// channel (here the Telecom app's simulator), once; a guest who gave none gets the email alone.
 async fn a_reminder_goes_by_text_when_the_guest_gave_a_number() {
     ferrum_kernel::env::set(HashMap::from([("FERRUM_TELECOM_SIMULATOR_OPEN".to_string(), Some("true".to_string()))]));
-    let t = boot("texts", &["telecom", "comms"]).await;
+    let t = boot("texts", &["telecom", "comms", "bookings_comms"]).await;
     let a = t.admin.clone();
     // The simulator becomes the text channel: by Telecom's upkeep where it is open, else by the administrator.
     ferrum_app_telecom::maintenance(&t.k, t.tenant).await.expect("Telecom's upkeep");
@@ -3138,7 +3159,7 @@ fn deposits_through_payments_end_to_end() {
 /// an_unpaid_deposit_releases_its_time, paid_after_the_hold_restores_or_refunds, guest_page_and_mail_show_the_pay_link,
 /// old_pending_bookings_are_expired_by_the_upgrade; each payment asked once, each refund once.
 async fn deposits_through_payments() {
-    let t = boot("pay", &["payments", "bookings_payments", "comms"]).await;
+    let t = boot("pay", &["payments", "bookings_payments", "comms", "bookings_comms"]).await;
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
     let at = |hhmm: &str| local(ist, day, hhmm);
@@ -3339,4 +3360,204 @@ async fn deposits_through_payments() {
     for b in [first, second, third, fourth, fifth] {
         assert_eq!(t.scalar(payments, Some(b)).await, 1, "one payment per booking");
     }
+}
+
+// ───────────── bookings-interapp-comms: meetings and guest mail through Comms' operations ─────────────
+
+/// A clinic with the real Mail, Chat and Calendar app and the meeting server stand-in (`meet` true), with `extra`
+/// packages, Noor working every day and a Video Consult with no link of its own: the kit, its admin and the service.
+async fn meet_world(slug: &str, extra: &[&str], meet: bool) -> (T, Ctx, Uuid) {
+    // SAFETY: the tests of this file run one at a time (`run`).
+    unsafe {
+        for (var, value) in [("FERRUM_MEET_URL", "wss://meet.clinic.test"), ("FERRUM_MEET_API_URL", "http://127.0.0.1:1")] {
+            if meet { std::env::set_var(var, value) } else { std::env::remove_var(var) }
+        }
+    }
+    let mut all = vec!["comms_app"];
+    all.extend_from_slice(extra);
+    let t = boot(slug, &all).await;
+    let comms = COMMS_VAULT.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("Comms' handle");
+    for (name, value) in [("meet.key", "APIclinic"), ("meet.secret", "clinic-secret")] {
+        use ferrum_kernel::vault::{New, Rule, Scope, Zeroizing};
+        let rule = Rule { reveal: name == "meet.key", hosts: vec!["meet.clinic.test".into(), "127.0.0.1".into()], ..Default::default() };
+        comms.set(&t.k, Scope::Installation, name, New::Value(Zeroizing::new(value.as_bytes().to_vec())), rule).await.expect("set");
+    }
+    let a = t.admin.clone();
+    let comms_settings = uid(&t.find_one("CommsSettings", json!({})).await);
+    t.update(&a, "CommsSettings", comms_settings, json!({"public_url": format!("https://{slug}.test")})).await;
+    t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60, "public_url": format!("https://{slug}.test")}))
+        .await;
+    t.user(&format!("noor@{slug}.test"), &["Bookings User"]).await;
+    let hours: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
+    let noor = t
+        .insert(&a, "BookingStaff", json!({"display_name": "Noor", "email": format!("noor@{slug}.test"), "time_zone": "Asia/Kolkata", "working_hours": hours}))
+        .await;
+    let svc = uid(&t
+        .insert(
+            &a,
+            "BookingService",
+            json!({"service_name": "Video Consult", "duration_minutes": 60, "price": "0", "location_type": "Video", "staff": [{"staff": sid(&noor)}]}),
+        )
+        .await);
+    (t, a, svc)
+}
+
+/// A public booking of `svc` three days ahead at `hhmm`: the stored booking.
+async fn meet_book(t: &T, svc: Uuid, hhmm: &str, who: &str) -> Doc {
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let v = t
+        .book(
+            json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, hhmm)), "name": who, "email": format!("{}@example.test", who.to_lowercase())}),
+        )
+        .await
+        .expect("booked");
+    t.find_one("Booking", json!({"number": v["booking"]["number"]})).await
+}
+
+/// The meetings of a booking, open ones first.
+async fn meetings_of(t: &T, b: Uuid) -> Vec<Doc> {
+    let mut found = t.list(&t.admin, "RecordMeeting", json!([["reference_entity", "=", "Booking"], ["reference_id", "=", b.to_string()]])).await.unwrap();
+    found.sort_by_key(|m| !m.get("ended_at").is_none_or(Value::is_null));
+    found
+}
+
+#[test]
+fn a_video_booking_opens_its_meeting_in_its_own_transaction() {
+    run(async {
+        let (t, a, svc) = meet_world("vidone", &["bookings_comms"], true).await;
+        let b = meet_book(&t, svc, "10:00", "Ana").await;
+        let ms = meetings_of(&t, uid(&b)).await;
+        assert_eq!(ms.len(), 1, "one meeting");
+        let noor = t.texts("select id::text from app_user where tenant_id = $1 and email = 'noor@vidone.test' and $2::uuid is null", None).await;
+        assert_eq!((ms[0]["host"].clone(), b["bcm_meeting"].clone()), (json!(noor[0]), ms[0]["id"].clone()), "hosted by the staff member");
+        assert!(b["location"].as_str().is_some_and(|l| l.contains("/meet/guest/")), "{}", b["location"]);
+        // Fault 1: a booking refused at save leaves no meeting behind (the second booking of the same time).
+        let ist: Tz = "Asia/Kolkata".parse().unwrap();
+        let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+        let before = t.scalar("select count(*) from e_record_meeting where tenant_id = $1 and $2::uuid is null", None).await;
+        let clash =
+            t.k.insert(
+                &a,
+                "Booking",
+                obj(json!({"service": svc.to_string(), "start_time": rfc(local(ist, day, "10:00")), "guest_name": "Bo", "guest_email": "bo@example.test"})),
+            )
+            .await;
+        assert!(clash.is_err(), "the time is taken");
+        assert_eq!(
+            t.scalar("select count(*) from e_record_meeting where tenant_id = $1 and $2::uuid is null", None).await,
+            before,
+            "nothing of the refused booking"
+        );
+    });
+}
+
+#[test]
+fn a_booking_waiting_for_its_deposit_has_no_meeting_until_confirmed() {
+    run(async {
+        let (t, _a, svc) = meet_world("vidwait", &["bookings_comms"], true).await;
+        // Waiting for the business's confirmation stands for waiting for a deposit: the base hook sees the final status.
+        let settings = uid(&t.find_one("BookingSettings", json!({})).await);
+        t.update(&t.admin, "BookingSettings", settings, json!({"approval_required": true})).await;
+        let b = meet_book(&t, svc, "11:00", "Bea").await;
+        assert_eq!((b["status"].clone(), b["location"].clone()), (json!("Pending"), Value::Null));
+        assert!(meetings_of(&t, uid(&b)).await.is_empty(), "no meeting while it waits");
+        t.act(&t.admin, "Booking", uid(&b), "confirm", json!({})).await;
+        assert_eq!(meetings_of(&t, uid(&b)).await.len(), 1);
+        assert!(t.get("Booking", uid(&b)).await["location"].as_str().is_some_and(|l| l.contains("/meet/guest/")));
+    });
+}
+
+#[test]
+fn a_moved_booking_moves_its_meeting_and_keeps_its_link() {
+    run(async {
+        let (t, a, svc) = meet_world("vidmove", &["bookings_comms"], true).await;
+        let b = meet_book(&t, svc, "10:00", "Cy").await;
+        let ist: Tz = "Asia/Kolkata".parse().unwrap();
+        let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+        let moved = t.act(&a, "Booking", uid(&b), "reschedule", json!({"start_time": rfc(local(ist, day, "11:00"))})).await;
+        let ms = meetings_of(&t, uid(&b)).await;
+        assert_eq!((ms.len(), ms[0]["id"].clone()), (1, b["bcm_meeting"].clone()), "the same meeting");
+        assert_eq!((instant(&ms[0]["starts_at"]), instant(&ms[0]["ends_at"])), (local(ist, day, "11:00"), local(ist, day, "12:00")));
+        assert_eq!(moved["location"], b["location"], "the guest's link stays");
+    });
+}
+
+#[test]
+fn a_cancelled_booking_ends_its_meeting_once() {
+    run(async {
+        let (t, a, svc) = meet_world("vidend", &["bookings_comms"], true).await;
+        let b = meet_book(&t, svc, "10:00", "Di").await;
+        let jobs = "select count(*) from job where tenant_id = $1 and kind like 'comms.%' and status = 'queued' and $2::uuid is null";
+        let before = t.scalar(jobs, None).await;
+        t.act(&a, "Booking", uid(&b), "cancel_booking", json!({})).await;
+        let ms = meetings_of(&t, uid(&b)).await;
+        assert!(ms.len() == 1 && !ms[0]["ended_at"].is_null(), "ended in the booking's transaction");
+        assert_eq!(t.scalar(jobs, None).await, before + 1, "Comms closes the room after the commit, by its own job");
+        assert!(t.action(&a, "Booking", uid(&b), "cancel_booking", json!({})).await.is_err(), "already cancelled");
+        assert_eq!(t.scalar(jobs, None).await, before + 1, "nothing queued again");
+    });
+}
+
+#[test]
+fn a_restored_booking_gets_a_new_meeting() {
+    run(async {
+        let (t, a, svc) = meet_world("vidback", &["bookings_comms"], true).await;
+        let settings = uid(&t.find_one("BookingSettings", json!({})).await);
+        t.update(&a, "BookingSettings", settings, json!({"approval_required": true})).await;
+        let b = meet_book(&t, svc, "10:00", "Eli").await;
+        t.act(&a, "Booking", uid(&b), "confirm", json!({})).await;
+        let first = t.get("Booking", uid(&b)).await;
+        // Expired, then back at its time (as a deposit paid late restores it).
+        let ctx = Ctx::system(t.tenant, t.k.registry.schema(t.tenant).await.unwrap());
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        t.k.update_tx(&ctx, &mut tx, "Booking", uid(&b), obj(json!({"status": "Expired"})), None).await.unwrap();
+        t.k.update_tx(&ctx, &mut tx, "Booking", uid(&b), obj(json!({"status": "Confirmed"})), None).await.unwrap();
+        tx.commit().await.unwrap();
+        let ms = meetings_of(&t, uid(&b)).await;
+        assert_eq!(ms.len(), 2, "a second meeting, the first ended: {ms:?}");
+        assert!(ms[0]["ended_at"].is_null() && !ms[1]["ended_at"].is_null());
+        let again = t.get("Booking", uid(&b)).await;
+        assert_ne!(again["location"], first["location"], "a new link");
+    });
+}
+
+#[test]
+fn a_meeting_that_cannot_be_made_never_stops_a_booking() {
+    run(async {
+        let (t, _a, svc) = meet_world("vidnone", &["bookings_comms"], false).await;
+        let b = meet_book(&t, svc, "10:00", "Fay").await;
+        assert_eq!((b["status"].clone(), b["location"].clone()), (json!("Confirmed"), Value::Null));
+        assert!(meetings_of(&t, uid(&b)).await.is_empty());
+    });
+}
+
+#[test]
+fn without_the_comms_connector_a_video_booking_has_no_link() {
+    run(async {
+        let (t, _a, svc) = meet_world("vidbare", &[], true).await;
+        let b = meet_book(&t, svc, "10:00", "Gil").await;
+        assert_eq!(b["location"], Value::Null);
+        assert!(meetings_of(&t, uid(&b)).await.is_empty());
+        t.maintain(Utc::now()).await;
+        assert!(t.mails_to("gil@example.test").await.is_empty(), "no Communication without the connector");
+        let rows = t.texts("select template from message_send where tenant_id = $1 and recipient = 'gil@example.test' and $2::uuid is null", None).await;
+        assert!(!rows.is_empty(), "the guest's mail goes through the platform's messages");
+    });
+}
+
+#[test]
+fn guest_mail_goes_through_comms_create_once() {
+    run(async {
+        let (t, _a, svc) = meet_world("vidmail", &["bookings_comms"], true).await;
+        meet_book(&t, svc, "10:00", "Hal").await;
+        t.maintain(Utc::now()).await;
+        t.maintain(Utc::now()).await;
+        let mails = t.mails_to("hal@example.test").await;
+        assert_eq!(mails.len(), 1, "one mail for the confirmation, however often upkeep runs: {mails:?}");
+        assert!(mails[0]["ics"].as_str().is_some_and(|i| i.contains("BEGIN:VCALENDAR")), "with its invitation");
+        let receipts: Vec<_> = receipts_of(&t).await.into_iter().filter(|r| r.1 == "comms.communication.create").collect();
+        assert_eq!(receipts.len(), 1, "asked once, under the notice's key");
+        assert!(receipts[0].2.contains("booking-mail:"), "{receipts:?}");
+    });
 }

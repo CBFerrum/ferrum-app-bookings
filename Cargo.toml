@@ -12,8 +12,6 @@ ferrum-kernel = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 ferrum-meta = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 ferrum-domain = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 ferrum-calc = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
-# A video meeting per booking (audit BK-48) when the Mail, Chat and Calendar app is installed.
-ferrum-app-comms = { git = "https://github.com/CBFerrum/ferrum-app-comms", branch = "main" }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }
@@ -37,6 +35,8 @@ icalendar = { version = "0.17", default-features = false, features = ["parser", 
 reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
+# Meetings and guest mail are Comms' operations, asked through the gate: the tests register the real app to answer them.
+ferrum-app-comms = { git = "https://github.com/CBFerrum/ferrum-app-comms", branch = "main" }
 # A staff booking's customer is ERP's operation, asked through the gate; the tests run on ERP's records (customers,
 # invoices, the ledger) and register the real app to answer it.
 ferrum-app-erp = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }

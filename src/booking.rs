@@ -613,7 +613,7 @@ impl DocHook for BookingHook {
         if !doc.contains_key("created_at") {
             schedule_new(hc, doc).await?;
         }
-        crate::video::sync(hc, doc).await
+        Ok(())
     }
 
     async fn validate(&self, _hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
@@ -638,7 +638,8 @@ impl DocHook for BookingHook {
                 }
             }
         }
-        Ok(())
+        // Last: the booking's video meeting, once its status is final (a booking waiting for its deposit has none).
+        crate::video::sync(hc, doc, old).await
     }
 
     async fn before_delete(&self, _hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {

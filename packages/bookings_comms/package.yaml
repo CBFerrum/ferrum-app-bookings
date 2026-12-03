@@ -1,0 +1,18 @@
+package: bookings_comms
+version: 0.1.0
+label: Bookings with Mail and Calendar
+description: "With the Mail, Chat and Calendar app: a video booking gets a meeting hosted by its staff member, the guest's mail carries its calendar invitation, and staff members' calendars and bookings are kept in step."
+depends: [bookings, comms]
+field_prefix: bcm_
+# Comms' operations this connector calls through the platform's gate (src/video.rs, src/notify.rs), at the package versions that offer them.
+uses:
+  - {capability: comms.record_meeting.open, version: ">=0.14.0, <1"}
+  - {capability: comms.record_meeting.reschedule, version: ">=0.14.0, <1"}
+  - {capability: comms.record_meeting.guest_link, version: ">=0.14.0, <1"}
+  - {capability: comms.record_meeting.end, version: ">=0.14.0, <1"}
+  - {capability: comms.communication.create, version: ">=0.13.5, <1"}
+
+overlays:
+  - entity: Booking
+    ops:
+      - {op: add_field, column: true, field: {name: bcm_meeting, type: link, to: RecordMeeting, read_only: true, hidden: true, no_copy: true, label: Meeting}}

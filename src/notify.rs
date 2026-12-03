@@ -16,6 +16,7 @@ use crate::{Instant, int, obj, time, token, when};
 use chrono::{Duration, Utc};
 use chrono_tz::Tz;
 use ferrum_domain::util::{id, s};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::messages::{self, Message, Recipient};
 use ferrum_kernel::{Ctx, Doc, Error, Kernel, Result, Tx, with_retry};
 use ferrum_meta::Schema;
@@ -81,7 +82,7 @@ pub fn change_messages(status: &str, last_change: &str, first: bool) -> (Option<
 }
 
 pub fn mail_installed(ctx: &Ctx) -> bool {
-    ctx.schema.packages.iter().any(|p| p == "comms") && ctx.schema.entity("Communication").is_some()
+    ctx.schema.packages.iter().any(|p| p == crate::video::PACKAGE)
 }
 
 /// Inserts the claim row; `false` when this notification was already claimed.
@@ -177,7 +178,7 @@ fn deposit_text(deposit: &Value) -> String {
 /// (with a calendar invitation for confirmations, moves and cancellations), otherwise through the
 /// server's own mailer (the invitation is a link in the email). `false` when there is no way to
 /// send, or no usable address.
-async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings) -> Result<bool> {
+async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, st: &Settings, claim: (&str, &str)) -> Result<bool> {
     let Some(to) = s(b, "guest_email") else { return Ok(false) };
     let via_mail_app = mail_installed(ctx);
     if !via_mail_app && k.mailer.is_none() {
@@ -265,8 +266,11 @@ async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, s
         "reference_entity": "Booking",
         "reference_id": bid.to_string(),
         "ics": invite,
+        "seen": true,
     }));
-    k.insert_tx(ctx, tx, "Communication", mail).await?;
+    // Comms' own create, through the gate, once per notice (the key is the notice's claim).
+    let create = Invocation::new("comms.communication.create", json!({"values": mail})).key(format!("booking-mail:{bid}:{}:{}", claim.0, claim.1));
+    k.call_tx(&crate::keys::handle(k)?, ctx, tx, &create).await?;
     Ok(true)
 }
 
@@ -386,7 +390,7 @@ async fn change_one(k: &Kernel, ctx: &Ctx, bid: Uuid) -> Result<usize> {
         let (guest, staff) = change_messages(s(&b, "status").unwrap_or_default(), s(&b, "last_change").unwrap_or_default(), notified == 0);
         let mut channels = Vec::new();
         if let Some(g) = guest
-            && email_guest(k, ctx, &mut tx, &b, g, &st).await?
+            && email_guest(k, ctx, &mut tx, &b, g, &st, ("change", &key)).await?
         {
             channels.push("email");
         }
@@ -426,7 +430,7 @@ async fn remind_one(k: &Kernel, ctx: &Ctx, bid: Uuid, start: Instant, due: &[i64
     {
         // By email and by text, each where the guest gave the address, under the one claim: at most once each.
         let mut channels: Vec<&str> = Vec::new();
-        if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st).await? {
+        if email_guest(k, ctx, &mut tx, &b, Guest::Reminder, &st, ("reminder", &key(nearest))).await? {
             channels.push("email");
         }
         if text_guest(k, ctx, &mut tx, &b, &st).await? {

@@ -82,6 +82,10 @@ pub fn register(hooks: &mut HookRegistry) {
 /// `bookings_payments`, its code this crate's. It ships with Bookings.
 pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.yaml");
 
+/// The manifest of the connector app with Mail, Chat and Calendar (`connectors/comms/app.yaml`): its package is
+/// `bookings_comms` (meetings, guest mail, staff calendars), its code this crate's.
+pub const COMMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/comms/app.yaml");
+
 /// This app's reports.
 pub fn reports() -> Vec<Arc<dyn ReportSource>> {
     vec![Arc::new(reports::BookingReports)]
@@ -153,6 +157,7 @@ mod tests {
         all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
         // Booking Deposits are payments of Payments'.
         all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
+        all.extend(ferrum_app_comms::packages().expect("Comms' packages"));
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
         let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "payments".into(), payments::PACKAGE.into()], &[], 1)
@@ -163,6 +168,9 @@ mod tests {
             catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(uses, [(payments::CREATE, "^0.1"), (payments::VOID, "^0.1"), (payments::REFUND, "^0.1")]);
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
+        assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
+        let comms: Vec<&str> = catalog.package(crate::video::PACKAGE).unwrap().manifest.uses.iter().map(|u| u.capability.as_str()).collect();
+        assert_eq!(comms, [crate::video::OPEN, crate::video::RESCHEDULE, crate::video::GUEST_LINK, crate::video::END, "comms.communication.create"]);
         // What it asks of ERP, too.
         let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(own, [(crate::booking::CUSTOMER_FOR, "^0.2")]);
