@@ -410,7 +410,7 @@ async fn book(k: &Kernel, ctx: &Ctx, body: &Map<String, Value>) -> Result<(u16, 
         let doc = k.get_tx(ctx, &mut tx, "Booking", doc_id(&doc)?, false).await?;
         let token = token::mint(&mut tx, ctx.tenant, doc_id(&doc)?).await?;
         let root = settings::site_root(&mut tx, ctx.tenant).await?;
-        let view = guest_view(ctx, &mut tx, &doc, &st, &root, &token).await?;
+        let view = guest_view(k, ctx, &mut tx, &doc, &st, &root, &token).await?;
         tx.commit().await?;
         let later: Vec<Value> = series.as_ref().and_then(|s| s["booked"].as_array().cloned()).unwrap_or_default();
         Ok(json!({"booking": view, "token": token, "later": later}))
@@ -428,7 +428,7 @@ async fn by_token(k: &Kernel, ctx: &Ctx, tx: &mut Tx, tok: &str, lock: bool) -> 
 }
 
 /// What a guest sees of their booking.
-async fn guest_view(ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, root: &str, tok: &str) -> Result<Value> {
+async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, root: &str, tok: &str) -> Result<Value> {
     let tz = notify::guest_zone(b, ctx);
     let now = Utc::now();
     let status = s(b, "status").unwrap_or_default();
@@ -495,7 +495,7 @@ async fn guest_view(ctx: &Ctx, tx: &mut Tx, b: &Doc, st: &Settings, root: &str, 
         "reschedule_until": active.then(|| ts(move_until)),
         "links": {"manage": st.manage_link(root, tok), "ics": st.absolute(&format!("{root}/manage/{tok}/booking.ics"))},
         // With Booking Deposits: the deposit asked for, and where to pay it while it is due.
-        "deposit": if ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE) { crate::payments::guest_view(ctx, tx, b).await? } else { Value::Null },
+        "deposit": if ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE) { crate::payments::guest_view(k, ctx, tx, b).await? } else { Value::Null },
     }))
 }
 
@@ -504,7 +504,7 @@ async fn manage(k: &Kernel, ctx: &Ctx, tok: &str) -> Result<Value> {
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
     let (st, b) = by_token(k, ctx, &mut tx, tok, false).await?;
     let root = settings::site_root(&mut tx, ctx.tenant).await?;
-    let view = guest_view(ctx, &mut tx, &b, &st, &root, tok).await?;
+    let view = guest_view(k, ctx, &mut tx, &b, &st, &root, tok).await?;
     tx.commit().await?;
     Ok(json!({"booking": view}))
 }
@@ -540,7 +540,7 @@ async fn change(k: &Kernel, ctx: &Ctx, tok: &str, what: Change) -> Result<Value>
             Change::Move(m) => booking::reschedule(k, ctx, &mut tx, &b, m, true).await?,
         };
         let root = settings::site_root(&mut tx, ctx.tenant).await?;
-        let view = guest_view(ctx, &mut tx, &after, &st, &root, tok).await?;
+        let view = guest_view(k, ctx, &mut tx, &after, &st, &root, tok).await?;
         tx.commit().await?;
         Ok(json!({"booking": view}))
     })

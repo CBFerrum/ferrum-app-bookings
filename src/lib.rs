@@ -69,14 +69,16 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("BookingResource", Arc::new(setup::ResourceHook))
         .register("BookingSettings", Arc::new(setup::SettingsHook))
         .add_site("bookings", site)
-        .add_event_sink(Arc::new(departures::Departures));
-    // The connector with Commerce: only where Booking Deposits is installed.
+        .add_event_sink(Arc::new(departures::Departures))
+        // Payments' events about deposits (the sink itself looks only where Booking Deposits is installed).
+        .add_event_sink(Arc::new(payments::DepositEvents));
+    // The connector with Payments: only where Booking Deposits is installed.
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
-        h.register("Booking", Arc::new(payments::BookingHook)).register("PaymentEntry", Arc::new(payments::PaidHook));
+        h.register("Booking", Arc::new(payments::BookingHook));
     });
 }
 
-/// The manifest of the connector app with Commerce (`connectors/payments/app.yaml`): its package is
+/// The manifest of the connector app with Payments (`connectors/payments/app.yaml`): its package is
 /// `bookings_payments`, its code this crate's. It ships with Bookings.
 pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/payments/app.yaml");
 
@@ -149,22 +151,17 @@ mod tests {
     fn packages_are_valid() {
         let mut all = ferrum_domain::packages().expect("platform packages");
         all.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-        // Booking Deposits are on Commerce's payment requests (its Finance and Telecom connectors are left out here).
-        all.extend(
-            ferrum_app_commerce::packages()
-                .expect("Commerce's packages")
-                .into_iter()
-                .filter(|p| !["commerce_subscriptions", "commerce_telecom"].contains(&p.name())),
-        );
+        // Booking Deposits are payments of Payments'.
+        all.extend(ferrum_app_payments::packages().expect("Payments' packages"));
         all.extend(super::packages().expect("app packages"));
         let catalog = ferrum_meta::Catalog::from_packages(all).unwrap_or_else(|e| panic!("{e}"));
-        let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "commerce".into(), payments::PACKAGE.into()], &[], 1)
+        let with_deposits = ferrum_meta::effective::build(&catalog, &["bookings".into(), "payments".into(), payments::PACKAGE.into()], &[], 1)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(with_deposits.entity("Booking").is_some_and(|b| b.field("bpay_payment_request").is_some()), "the connector's fields");
-        // What it calls of Commerce is what its package declares, at the versions it was built for.
+        assert!(with_deposits.entity("Booking").is_some_and(|b| b.field("bpay_payment").is_some()), "the connector's fields");
+        // What it calls of Payments is what its package declares, at the versions it was built for.
         let uses: Vec<(&str, &str)> =
             catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
-        assert_eq!(uses, [(payments::REQUEST_PAYMENT, "^0.6"), (payments::REFUND, "^0.6"), (payments::CANCEL, "^0.6")]);
+        assert_eq!(uses, [(payments::CREATE, "^0.1"), (payments::VOID, "^0.1"), (payments::REFUND, "^0.1")]);
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         // What it asks of ERP, too.
         let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();

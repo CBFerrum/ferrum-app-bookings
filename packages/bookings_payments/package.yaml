@@ -1,14 +1,14 @@
 package: bookings_payments
-version: 0.2.0
+version: 0.3.0
 label: Booking Deposits
-description: Deposits for paid bookings through the store's payment methods - asked for when a guest books, the booking confirmed when it is paid, and refunded by the service's terms when the booking is cancelled.
-depends: [bookings, commerce]
+description: Deposits for paid bookings through Payments - asked for when a guest books, the booking confirmed when it is paid, and refunded by the service's terms when the booking is cancelled.
+depends: [bookings, payments]
 field_prefix: bpay_
-# Commerce's operations it calls through the platform's gate (src/payments.rs), at the versions it was built for.
+# Payments' operations it calls through the platform's gate (src/payments.rs), at the versions it was built for.
 uses:
-  - {capability: commerce.sales_invoice.request_payment, version: "^0.6"}
-  - {capability: commerce.payment_request.refund, version: "^0.6"}
-  - {capability: commerce.payment_request.cancel, version: "^0.6"}
+  - {capability: payments.payment_intent.create, version: "^0.1"}
+  - {capability: payments.payment_intent.void, version: "^0.1"}
+  - {capability: payments.payment_intent.refund, version: "^0.1"}
 
 overlays:
   - entity: BookingService
@@ -23,13 +23,13 @@ overlays:
           description: "Of the deposit, kept when the booking is cancelled later than that"}}
   - entity: BookingSettings
     ops:
-      - {op: add_field, column: true, field: {name: bpay_payment_method, type: data, max_length: 40, label: Deposit Payment Method,
-          description: "The store payment method (a gateway plugin's name) guests pay deposits through. Empty: no deposits are asked for"}}
+      - {op: add_field, column: true, field: {name: bpay_payment_account, type: link, to: PaymentAccount, label: Deposit Payment Account,
+          description: "The payment account (Payments) guests pay deposits through. Empty: no deposits are asked for"}}
       - {op: add_field, column: true, field: {name: bpay_hold_minutes, type: int, min: 1, max: 525600, label: Unpaid Deposit Holds Its Time (Minutes),
-          description: "From booking, a booking waiting for its deposit keeps its time this long; then the time is released and the guest told. Empty: until the deposit request itself expires (the store payment method's expiry)"}}
+          description: "From booking, a booking waiting for its deposit keeps its time this long; then the time is released and the guest told. Empty: until the payment page itself closes"}}
   - entity: Booking
     ops:
       - {op: add_field, column: true, field: {name: bpay_deposit, type: currency, read_only: true, no_copy: true, label: Deposit}}
-      - {op: add_field, column: true, field: {name: bpay_payment_request, type: link, to: PaymentRequest, read_only: true, no_copy: true, label: Deposit Request}}
+      - {op: add_field, column: true, field: {name: bpay_payment, type: link, to: PaymentIntent, read_only: true, no_copy: true, label: Deposit Payment}}
       - {op: add_field, column: true, field: {name: bpay_kept, type: currency, read_only: true, no_copy: true, label: Deposit Kept, description: What the cancellation terms kept}}
-      - {op: add_field, column: true, field: {name: bpay_refund, type: link, to: OrderRefund, read_only: true, no_copy: true, label: Deposit Refund}}
+      - {op: add_field, column: true, field: {name: bpay_refund, type: link, to: PaymentRefund, read_only: true, no_copy: true, label: Deposit Refund}}

@@ -1,80 +1,54 @@
-//! Deposits for paid bookings (the `bookings_payments` package, with Commerce). A guest's booking of
+//! Deposits for paid bookings (the `bookings_payments` package, with Payments). A guest's booking of
 //! a service that takes a deposit waits as Pending: it is invoiced at once, and part of the invoice
-//! is asked for through the store's payment method; paying it confirms the booking. Cancelling the
-//! booking settles the deposit by the service's terms: cancelled early enough, all of it comes
-//! back; later, the service keeps its share. The invoice is credited for what is not kept, and what
-//! the guest paid beyond that goes back through the gateway, once a person approves the refund.
+//! is asked for as a payment of the payment account Booking Settings name; the payment taken confirms
+//! the booking. Cancelling the booking settles the deposit by the service's terms: cancelled early
+//! enough, all of it comes back; later, the service keeps its share. The invoice is credited for what
+//! is not kept, and what the guest paid beyond that is asked back as a refund of the payment.
 //!
-//! Commerce's requests and refunds are its operations, called through the platform's gate in the
-//! booking's transaction as Bookings (the `uses` of `packages/bookings_payments/package.yaml`): each
-//! once per key, the key the booking and the step, so the same step done again makes nothing new.
+//! Payments' operations are called through the platform's gate in the booking's transaction as
+//! Bookings (the `uses` of `packages/bookings_payments/package.yaml`): each once per key, the key the
+//! booking and the step. Payments' events are hints: each is claimed once, then the payment is read
+//! and the booking moved by what it says now; upkeep reads the payments it waits for, so a lost
+//! event is repaired. An unpaid booking's invoice is cancelled only once its payment has ended.
 
 use crate::{doc_id, time};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use ferrum_domain::util::{d, elevated, get, id, money, rows, s, set, sys};
 use ferrum_kernel::capability::Invocation;
-use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, Tx};
+use ferrum_kernel::outbox::{self, Event};
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, EventSink, HookCtx, Kernel, Result, Tx};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(crate) const PACKAGE: &str = "bookings_payments";
 
-/// Commerce's operations Booking Deposits uses: each declared in its package with the versions it was built for.
-pub(crate) const REQUEST_PAYMENT: &str = "commerce.sales_invoice.request_payment";
-pub(crate) const REFUND: &str = "commerce.payment_request.refund";
-pub(crate) const CANCEL: &str = "commerce.payment_request.cancel";
+/// Payments' operations Booking Deposits uses: each declared in its package with the versions it was built for.
+pub(crate) const CREATE: &str = "payments.payment_intent.create";
+pub(crate) const VOID: &str = "payments.payment_intent.void";
+pub(crate) const REFUND: &str = "payments.payment_intent.refund";
 
-/// Commerce's operation `capability` on `input`, as Bookings, for `ctx`'s person, in `tx`, once per `key`: its result.
+/// Who claims Payments' events here (`outbox::first_time`).
+const CONSUMER: &str = "bookings.deposits";
+/// A payment still open to the payer, or being taken.
+const LIVE: [&str; 4] = ["Open", "Awaiting Payer", "Processing", "Authorized"];
+/// A payment that took nothing and never will.
+const ENDED: [&str; 3] = ["Voided", "Expired", "Failed"];
+
+/// Payments' operation `capability` on `input`, as Bookings, for `ctx`'s person, in `tx`, once per `key`: its result.
 async fn call(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, input: Value, key: String) -> Result<Value> {
     Ok(k.call_tx(&crate::keys::handle(k)?, ctx, tx, &Invocation::new(capability, input).key(key)).await?.result)
 }
 
 /// The id a result names under `field`.
 fn made(result: &Value, field: &str) -> Result<Uuid> {
-    result[field].as_str().and_then(|v| v.parse().ok()).ok_or_else(|| Error::internal(format!("Commerce answered without its {field}")))
+    result[field].as_str().and_then(|v| v.parse().ok()).ok_or_else(|| Error::internal(format!("Payments answered without its {field}")))
 }
 
-/// A submitted request for `amount` of the booking's `invoice` through the store's method `gateway`; key `deposit:{booking}`.
-async fn request_payment(
-    k: &Kernel,
-    ctx: &Ctx,
-    tx: &mut Tx,
-    booking: Uuid,
-    invoice: Uuid,
-    gateway: &str,
-    amount: Decimal,
-    payer: Option<&str>,
-) -> Result<Uuid> {
-    let input = json!({"id": invoice, "params": {"gateway": gateway, "amount": money(amount), "payer_email": payer}});
-    made(&call(k, ctx, tx, REQUEST_PAYMENT, input, format!("deposit:{booking}")).await?, "payment_request")
-}
-
-/// A Requested refund of `amount` of the paid request `pr`, against `credit_note`; key `{step}:{booking}`.
-async fn refund(
-    k: &Kernel,
-    ctx: &Ctx,
-    tx: &mut Tx,
-    step: &str,
-    booking: Uuid,
-    pr: Uuid,
-    amount: Decimal,
-    credit_note: Option<Uuid>,
-    note: &str,
-) -> Result<Uuid> {
-    let input = json!({"id": pr, "params": {"amount": money(amount), "credit_note": credit_note, "note": note}});
-    made(&call(k, ctx, tx, REFUND, input, format!("{step}:{booking}")).await?, "refund")
-}
-
-/// The unpaid request `pr` cancelled; key `deposit-cancel:{booking}`.
-async fn cancel_request(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, pr: Uuid) -> Result<()> {
-    call(k, ctx, tx, CANCEL, json!({"id": pr}), format!("deposit-cancel:{booking}")).await.map(drop)
-}
-
-/// The share of the price a new booking takes as a deposit, and the method it is paid through:
-/// for guests' bookings of paid services that take one, where a payment method is set.
-async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(Decimal, String)>> {
+/// The share of the price a new booking takes as a deposit, and the payment account it is paid
+/// through: for guests' bookings of paid services that take one, where an account is set.
+async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(Decimal, Uuid)>> {
     if s(doc, "source") != Some("Public") || d(doc, "amount") <= Decimal::ZERO {
         return Ok(None);
     }
@@ -85,13 +59,13 @@ async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(D
         .fetch_optional(&mut **tx)
         .await?
         .flatten();
-    let method: Option<String> = sqlx::query_scalar("select bpay_payment_method from e_booking_settings where tenant_id = $1 limit 1")
+    let account: Option<Uuid> = sqlx::query_scalar("select bpay_payment_account from e_booking_settings where tenant_id = $1 limit 1")
         .bind(tenant)
         .fetch_optional(&mut **tx)
         .await?
         .flatten();
-    Ok(match (percent.filter(|p| *p > Decimal::ZERO), method.filter(|m| !m.trim().is_empty())) {
-        (Some(p), Some(m)) => Some((p, m)),
+    Ok(match (percent.filter(|p| *p > Decimal::ZERO), account) {
+        (Some(p), Some(a)) => Some((p, a)),
         _ => None,
     })
 }
@@ -100,6 +74,12 @@ async fn deposit_terms(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<Option<(D
 /// `start`: nothing at least `refund_hours` before it, else `keep_percent` of it.
 pub fn kept(deposit: Decimal, start: crate::Instant, now: crate::Instant, refund_hours: i64, keep_percent: Decimal) -> Decimal {
     if now <= start - Duration::hours(refund_hours) { Decimal::ZERO } else { (deposit * keep_percent / Decimal::ONE_HUNDRED).round_dp(2).min(deposit) }
+}
+
+/// Until when the deposit's payment page stays open: the booking's own hold, but never shorter than
+/// the account's provider keeps a page open (`min_page_minutes`); no hold, the account's own.
+pub fn page_until(now: crate::Instant, hold: Option<crate::Instant>, min_page_minutes: Option<i64>) -> Option<crate::Instant> {
+    hold.map(|h| h.max(now + Duration::minutes(min_page_minutes.unwrap_or(0))))
 }
 
 pub struct BookingHook;
@@ -127,57 +107,72 @@ impl DocHook for BookingHook {
     }
 }
 
-/// Invoices a new booking and asks for its deposit.
+/// Invoices a new booking and asks for its deposit as a payment of the settings' account.
 async fn ask_deposit(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
-    let Some((percent, method)) = deposit_terms(hc.tx, hc.ctx.tenant, doc).await? else { return Ok(()) };
+    let Some((percent, account)) = deposit_terms(hc.tx, hc.ctx.tenant, doc).await? else { return Ok(()) };
     if s(doc, "status") == Some("Waitlisted") {
         return Ok(());
     }
     let booking = doc_id(doc)?;
-    let engine = elevated(hc.ctx);
+    let (engine, sctx) = (elevated(hc.ctx), sys(hc.ctx));
     // The invoice a confirmed booking would get (the action waits for confirmation; this does not).
     crate::booking::invoice(hc, doc).await?;
-    let fresh = hc.kernel.get_tx(&sys(hc.ctx), hc.tx, "Booking", booking, false).await?;
+    let fresh = hc.kernel.get_tx(&sctx, hc.tx, "Booking", booking, false).await?;
     let invoice = id(&fresh, "sales_invoice").ok_or_else(|| Error::internal("the booking was not invoiced"))?;
     let invoice = hc.kernel.submit_tx(&engine, hc.tx, "SalesInvoice", invoice, None).await?;
-    let deposit = (d(&invoice, "grand_total") * percent / Decimal::ONE_HUNDRED).round_dp(2);
-    // Nothing owed on it: Commerce refuses to ask, as any other refusal; this one keeps its own words.
     if d(&invoice, "outstanding_amount") <= Decimal::ZERO {
         return Err(Error::internal("nothing to ask for on the booking's invoice"));
     }
-    let invoice = doc_id(&invoice)?;
-    let request = request_payment(hc.kernel, hc.ctx, hc.tx, booking, invoice, &method, deposit, s(doc, "guest_email")).await?;
+    // What the account's provider needs to know, read on the account (never its connection).
+    let acc = hc.kernel.get_tx(&sctx, hc.tx, "PaymentAccount", account, false).await?;
+    let precision = match id(&acc, "currency") {
+        Some(c) => hc.kernel.get_tx(&sctx, hc.tx, "Currency", c, false).await?.get("precision").and_then(Value::as_i64).unwrap_or(2),
+        None => 2,
+    };
+    let deposit = (d(&invoice, "grand_total") * percent / Decimal::ONE_HUNDRED).round_dp(precision.clamp(0, 6) as u32);
+    let until = page_until(Utc::now(), hold_until(hc.tx, hc.ctx.tenant, &fresh).await?, acc.get("min_page_minutes").and_then(Value::as_i64));
+    let values = json!({
+        "account": account, "invoice": doc_id(&invoice)?, "amount": money(deposit),
+        "description": format!("Deposit for booking {}", s(&fresh, "number").unwrap_or_default()).chars().take(200).collect::<String>(),
+        "customer": fresh.get("customer"), "source_entity": "Booking", "source_id": booking.to_string(), "purpose": "deposit",
+        "payer_email": fresh.get("guest_email"), "payer_name": fresh.get("guest_name"), "expires_at": until.map(crate::ts),
+    });
+    let payment = made(&call(hc.kernel, hc.ctx, hc.tx, CREATE, json!({"values": values}), format!("deposit:{booking}")).await?, "id")?;
     let mut v = Doc::new();
     set(&mut v, "bpay_deposit", money(deposit));
-    set(&mut v, "bpay_payment_request", request.to_string());
-    hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "Booking", booking, v).await
+    set(&mut v, "bpay_payment", payment.to_string());
+    hc.kernel.set_values_tx(&sctx, hc.tx, "Booking", booking, v).await
 }
 
-/// A cancelled booking's deposit, by the service's terms: an unpaid one stops being asked for (and
-/// its invoice is cancelled); a paid one is kept in part, the invoice credited for the rest and
-/// what was paid beyond what is kept asked to go back.
+/// A cancelled booking's deposit, by the service's terms.
 async fn settle(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
     // The business let the time go: all of a paid deposit comes back, whatever the terms say of a guest's cancellation.
     settle_with(hc.kernel, hc.ctx, hc.tx, doc, s(doc, "cancelled_by") == Some("Business")).await
 }
 
-/// [`settle`]; with `all_back`, a paid deposit comes back whole whatever the terms (the business let
-/// the time go).
+/// [`settle`]: a payment still open is voided (its invoice cancelled once Payments confirms the
+/// void, never here); one that ended has its unpaid invoice cancelled now; one taken is kept in
+/// part, the invoice credited for the rest and what was paid beyond what is kept asked back. With
+/// `all_back`, a taken deposit comes back whole whatever the terms (the business let the time go).
 async fn settle_with(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, all_back: bool) -> Result<()> {
-    let Some(pr) = id(doc, "bpay_payment_request") else { return Ok(()) };
+    let Some(pi) = id(doc, "bpay_payment") else { return Ok(()) };
     let sctx = sys(ctx);
     let engine = elevated(ctx);
     let booking = doc_id(doc)?;
-    let request = k.get_tx(&sctx, tx, "PaymentRequest", pr, true).await?;
+    let payment = k.get_tx(&sctx, tx, "PaymentIntent", pi, true).await?;
+    let status = s(&payment, "status").unwrap_or_default().to_string();
     let invoice = id(doc, "sales_invoice").ok_or_else(|| Error::internal("a booking with a deposit without its invoice"))?;
-    if s(&request, "status") != Some("Paid") {
-        if matches!(s(&request, "status"), Some("Initiated" | "Failed")) && request.get("docstatus").and_then(Value::as_i64) == Some(1) {
-            cancel_request(k, ctx, tx, booking, pr).await?;
+    if LIVE.contains(&status.as_str()) {
+        if payment.get("closing").is_none_or(Value::is_null) {
+            let why = format!("Booking {} no longer holds its time", s(doc, "number").unwrap_or_default());
+            call(k, ctx, tx, VOID, json!({"id": pi, "params": {"reason": why}}), format!("deposit-cancel:{booking}")).await?;
         }
-        let inv = k.get_tx(&sctx, tx, "SalesInvoice", invoice, false).await?;
-        if inv.get("docstatus").and_then(Value::as_i64) == Some(1) && d(&inv, "outstanding_amount") == d(&inv, "grand_total") {
-            k.cancel_tx(&engine, tx, "SalesInvoice", invoice, None).await?;
-        }
+        return Ok(());
+    }
+    if ENDED.contains(&status.as_str()) {
+        return cancel_unpaid(k, &engine, tx, invoice).await;
+    }
+    if doc.get("bpay_kept").is_some_and(|v| !v.is_null()) {
         return Ok(());
     }
     let service = id(doc, "service").ok_or_else(|| Error::internal("booking without service"))?;
@@ -187,7 +182,7 @@ async fn settle_with(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, all_back: bo
             .bind(service)
             .fetch_one(&mut **tx)
             .await?;
-    let deposit = d(&request, "amount");
+    let deposit = d(&payment, "captured_amount");
     let start = time(doc, "start_time").ok_or_else(|| Error::internal("booking without a start"))?;
     let keep = if all_back { Decimal::ZERO } else { kept(deposit, start, Utc::now(), hours.unwrap_or(24), keep.unwrap_or(Decimal::ONE_HUNDRED)) };
     let inv = k.get_tx(&sctx, tx, "SalesInvoice", invoice, false).await?;
@@ -198,18 +193,37 @@ async fn settle_with(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, all_back: bo
         let note = credit(k, ctx, tx, &engine, &inv, (total - keep) / total).await?;
         let owed_back = (-d(&note, "outstanding_amount")).max(Decimal::ZERO).min(deposit);
         if owed_back > Decimal::ZERO {
+            let number = s(doc, "number").unwrap_or_default();
             let why = if all_back {
-                format!("Booking {}: its deposit came after its time was released, and the time was taken", s(doc, "number").unwrap_or_default())
+                format!("Booking {number}: the business let its time go, so its whole deposit goes back")
             } else {
-                format!("Booking {} cancelled: {} of its deposit back by the service's terms", s(doc, "number").unwrap_or_default(), owed_back.normalize())
+                format!("Booking {number} cancelled: {} of its deposit back by the service's terms", owed_back.normalize())
             };
             // The late refund is a step of its own: a booking's cancellation and its late payment never share a key.
             let step = if all_back { "deposit-late-refund" } else { "deposit-refund" };
-            let refund = refund(k, ctx, tx, step, booking, pr, owed_back, id(&note, "id"), &why).await?;
-            set(&mut v, "bpay_refund", refund.to_string());
+            let params = |approve: bool| json!({"id": pi, "params": {"amount": money(owed_back), "credit_note": id(&note, "id"), "reason": "Requested by Customer", "note": why, "approve": approve}});
+            // The business's own cancellation is approved by Bookings where an administrator granted it that; else, and
+            // for a guest's cancellation, a person in Payments approves it. A refused call leaves nothing behind.
+            let asked = match all_back {
+                true => match call(k, ctx, tx, REFUND, params(true), format!("{step}:{booking}")).await {
+                    Err(Error::Forbidden(_)) => call(k, ctx, tx, REFUND, params(false), format!("{step}:{booking}")).await?,
+                    other => other?,
+                },
+                false => call(k, ctx, tx, REFUND, params(false), format!("{step}:{booking}")).await?,
+            };
+            set(&mut v, "bpay_refund", made(&asked, "refund")?.to_string());
         }
     }
     k.set_values_tx(&sctx, tx, "Booking", booking, v).await
+}
+
+/// The booking's invoice cancelled while nothing of it is paid (a deposit that ended unpaid).
+async fn cancel_unpaid(k: &Kernel, engine: &Ctx, tx: &mut Tx, invoice: Uuid) -> Result<()> {
+    let inv = k.get_tx(&sys(engine), tx, "SalesInvoice", invoice, true).await?;
+    if inv.get("docstatus").and_then(Value::as_i64) == Some(1) && d(&inv, "outstanding_amount") == d(&inv, "grand_total") {
+        k.cancel_tx(engine, tx, "SalesInvoice", invoice, None).await?;
+    }
+    Ok(())
 }
 
 /// A submitted credit note against `inv` for `share` of it: its lines at that share of their price.
@@ -237,97 +251,150 @@ async fn credit(k: &Kernel, ctx: &Ctx, tx: &mut Tx, actor: &Ctx, inv: &Doc, shar
     get(k, &sys(ctx), tx, "SalesInvoice", note).await
 }
 
-/// On payment entries: a booking's deposit paid confirms the booking. Paid after its hold ran out,
-/// the booking is restored at its time when that is still free; when it is not, upkeep refunds it.
-pub struct PaidHook;
+/// Brings one booking in step with its deposit's payment as it reads now (locked, in `tx`): taken,
+/// a Pending booking is confirmed and an Expired one restored at its time when still free, else its
+/// whole deposit asked back; ended unpaid, a Pending booking is released and an unpaid invoice of a
+/// released or cancelled booking cancelled. `true` when something changed.
+async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::Instant) -> Result<bool> {
+    let b = match k.get_tx(ctx, tx, "Booking", booking, true).await {
+        Ok(b) => b,
+        Err(Error::NotFound(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Some(pi) = id(&b, "bpay_payment") else { return Ok(false) };
+    let payment = k.get_tx(ctx, tx, "PaymentIntent", pi, true).await?;
+    let paid = s(&payment, "status") == Some("Captured");
+    let ended = ENDED.contains(&s(&payment, "status").unwrap_or_default());
+    let engine = elevated(ctx);
+    Ok(match (s(&b, "status").unwrap_or_default(), paid, ended) {
+        ("Pending", true, _) => {
+            crate::booking::confirm(k, &engine, tx, &b).await?;
+            true
+        }
+        ("Expired", true, _) if b.get("bpay_kept").is_none_or(Value::is_null) => {
+            if !crate::booking::restore(k, &engine, tx, &b).await? {
+                settle_with(k, ctx, tx, &b, true).await?;
+                crate::booking::told(k, ctx, tx, &b, "Refunded").await?;
+            }
+            true
+        }
+        ("Pending", false, true) => {
+            crate::booking::expire(k, ctx, tx, &b).await?;
+            settle_with(k, ctx, tx, &b, false).await?;
+            true
+        }
+        ("Pending", false, false) if hold_over(tx, ctx.tenant, &b, now).await? => {
+            // The time goes back; the payment page may still take the money until it closes (then: restored or refunded).
+            crate::booking::expire(k, ctx, tx, &b).await?;
+            true
+        }
+        ("Expired" | "Cancelled", false, true) => {
+            let invoice = id(&b, "sales_invoice").ok_or_else(|| Error::internal("a booking with a deposit without its invoice"))?;
+            cancel_unpaid(k, &engine, tx, invoice).await?;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// Payments' events about deposits: claimed once each, then the payment read and the booking followed
+/// (never by the event's own status: it is a hint).
+pub struct DepositEvents;
 
 #[async_trait]
-impl DocHook for PaidHook {
-    async fn on_submit(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
-        let Some(pr) = id(doc, "commerce_payment_request") else { return Ok(()) };
-        let booking: Option<Uuid> =
-            sqlx::query_scalar("select id from e_booking where tenant_id = $1 and bpay_payment_request = $2 and status in ('Pending', 'Expired')")
-                .bind(hc.ctx.tenant)
-                .bind(pr)
-                .fetch_optional(&mut **hc.tx)
-                .await?;
-        let Some(booking) = booking else { return Ok(()) };
-        let b = hc.kernel.get_tx(&sys(hc.ctx), hc.tx, "Booking", booking, true).await?;
-        if s(&b, "status") == Some("Pending") {
-            crate::booking::confirm(hc.kernel, &elevated(hc.ctx), hc.tx, &b).await?;
-        } else {
-            crate::booking::restore(hc.kernel, &elevated(hc.ctx), hc.tx, &b).await?;
+impl EventSink for DepositEvents {
+    async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
+        let topic = ev.topic.strip_prefix("payments.").unwrap_or_default();
+        let ours =
+            ev.payload.get("source_entity").and_then(Value::as_str) == Some("Booking") && ev.payload.get("purpose").and_then(Value::as_str) == Some("deposit");
+        if !ours || !matches!(topic, "intent_captured" | "intent_capture_reversed" | "intent_voided" | "intent_expired" | "intent_failed") {
+            return Ok(());
         }
-        Ok(())
+        let schema = k.registry.schema(ev.tenant_id).await?;
+        if !schema.packages.iter().any(|p| p == PACKAGE) {
+            return Ok(());
+        }
+        let Some(booking) = ev.payload.get("source_id").and_then(Value::as_str).and_then(|b| b.parse::<Uuid>().ok()) else { return Ok(()) };
+        let ctx = Ctx::system(ev.tenant_id, schema);
+        ferrum_kernel::with_retry(|| async {
+            let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
+            if outbox::first_time(&mut tx, ev.tenant_id, CONSUMER, ev.id).await? {
+                follow(k, &ctx, &mut tx, booking, Utc::now()).await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
     }
 }
 
-/// Upkeep of unpaid deposits, for a workspace with Booking Deposits:
-/// * a Pending booking whose deposit is unpaid past its hold (the service's or the settings' hold
-///   minutes from booking, or else the deposit request's own expiry) becomes Expired: its time and
-///   seats are released and the guest told. The request stays payable until it expires itself.
-/// * an Expired booking whose request can no longer be paid has the request and invoice cancelled.
-/// * an Expired booking paid late whose time was taken meanwhile has the whole deposit refunded.
-///
-/// Every row is re-checked under the locks a payment takes, in its order (request, invoice,
-/// booking), so a payment and its expiry cannot both win; each change happens once.
+/// Upkeep of deposits, for a workspace with Booking Deposits: every booking waiting on its payment
+/// (Pending), released while its payment may still be taken (Expired, nothing kept), or cancelled
+/// with an invoice nothing was paid on, is followed by reading its payment, so a lost event changes
+/// nothing. Bookings of before Payments (the old `bpay_payment_request` link, no payment) that still
+/// wait are released once: their old requests can no longer be paid.
 pub(crate) async fn upkeep(k: &Kernel, ctx: &Ctx, now: crate::Instant) -> Result<usize> {
     if !ctx.schema.packages.iter().any(|p| p == PACKAGE) {
         return Ok(0);
     }
+    let mut done = old_pending(k, ctx).await?;
     let mut tx = k.db.tenant_tx(ctx.tenant).await?;
-    let due: Vec<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
-        "select b.id, b.bpay_payment_request, b.sales_invoice, b.status from e_booking b \
-         join e_payment_request pr on pr.tenant_id = b.tenant_id and pr.id = b.bpay_payment_request \
-         join e_booking_service sv on sv.tenant_id = b.tenant_id and sv.id = b.service \
-         left join e_booking_settings st on st.tenant_id = b.tenant_id \
-         left join e_sales_invoice si on si.tenant_id = b.tenant_id and si.id = b.sales_invoice \
-         where b.tenant_id = $1 and b.sales_invoice is not null and ( \
-           (b.status = 'Pending' and pr.status <> 'Paid' and (pr.status in ('Expired', 'Cancelled') or pr.expires_at <= $2 \
-              or b.created_at + make_interval(mins => coalesce(sv.bpay_hold_minutes, st.bpay_hold_minutes)::int) <= $2)) \
-           or (b.status = 'Expired' and pr.status in ('Expired', 'Cancelled') and si.docstatus = 1 and si.outstanding_amount = si.grand_total) \
-           or (b.status = 'Expired' and pr.status = 'Paid' and b.bpay_kept is null)) \
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "select b.id from e_booking b left join e_sales_invoice si on si.tenant_id = b.tenant_id and si.id = b.sales_invoice \
+         where b.tenant_id = $1 and b.bpay_payment is not null and (b.status = 'Pending' \
+           or (b.status = 'Expired' and b.bpay_kept is null) \
+           or (b.status in ('Expired', 'Cancelled') and si.docstatus = 1 and si.outstanding_amount = si.grand_total)) \
          order by b.created_at, b.id limit 200",
     )
     .bind(ctx.tenant)
-    .bind(now)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let mut done = 0;
-    for (booking, pr, invoice, _) in due {
+    for booking in due {
         done += ferrum_kernel::with_retry(|| async {
             let mut tx = k.db.tenant_tx(ctx.tenant).await?;
-            let request = k.get_tx(ctx, &mut tx, "PaymentRequest", pr, true).await?;
-            k.get_tx(ctx, &mut tx, "SalesInvoice", invoice, true).await?;
-            let b = k.get_tx(ctx, &mut tx, "Booking", booking, true).await?;
-            let paid = s(&request, "status") == Some("Paid");
-            let payable = matches!(s(&request, "status"), Some("Initiated" | "Failed")) && time(&request, "expires_at").is_none_or(|t| t > now);
-            let n = match (s(&b, "status"), paid) {
-                (Some("Pending"), false) if !payable || hold_over(&mut tx, ctx.tenant, &b, now).await? => {
-                    crate::booking::expire(k, ctx, &mut tx, &b).await?;
-                    if !payable {
-                        settle_with(k, ctx, &mut tx, &b, false).await?;
-                    }
-                    1
-                }
-                (Some("Expired"), false) if !payable => {
-                    settle_with(k, ctx, &mut tx, &b, false).await?;
-                    1
-                }
-                (Some("Expired"), true) if b.get("bpay_kept").is_none_or(Value::is_null) => {
-                    settle_with(k, ctx, &mut tx, &b, true).await?;
-                    crate::booking::told(k, ctx, &mut tx, &b, "Refunded").await?;
-                    1
-                }
-                _ => 0,
-            };
+            let n = follow(k, ctx, &mut tx, booking, now).await?;
             tx.commit().await?;
-            Ok(n)
+            Ok(usize::from(n))
         })
         .await?;
     }
     Ok(done)
+}
+
+/// The upgrade step: Pending bookings still linked to an old Commerce request (a column the platform
+/// keeps after the field went) and to no payment are released, each once, as an unpaid one would be.
+async fn old_pending(k: &Kernel, ctx: &Ctx) -> Result<usize> {
+    let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+    let old: bool = sqlx::query_scalar(
+        "select exists (select 1 from information_schema.columns where table_schema = current_schema() and table_name = 'e_booking' \
+         and column_name = 'bpay_payment_request')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let ids: Vec<Uuid> = if old {
+        sqlx::query_scalar(
+            "select id from e_booking where tenant_id = $1 and status = 'Pending' and bpay_payment_request is not null and bpay_payment is null \
+             order by created_at, id limit 200",
+        )
+        .bind(ctx.tenant)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        vec![]
+    };
+    tx.commit().await?;
+    let mut n = 0;
+    for booking in ids {
+        let mut tx = k.db.tenant_tx(ctx.tenant).await?;
+        let b = k.get_tx(ctx, &mut tx, "Booking", booking, true).await?;
+        if s(&b, "status") == Some("Pending") {
+            crate::booking::expire(k, ctx, &mut tx, &b).await?;
+            n += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok(n)
 }
 
 /// Whether the hold of a Pending booking's unpaid deposit ran out by `now`.
@@ -336,7 +403,7 @@ async fn hold_over(tx: &mut Tx, tenant: Uuid, b: &Doc, now: crate::Instant) -> R
 }
 
 /// Until when the time of a Pending booking is held for its unpaid deposit: its service's hold
-/// minutes, or the settings', from when it was booked (none set: no hold, only the request's own expiry).
+/// minutes, or the settings', from when it was booked (none set: no hold, only the payment page's own end).
 async fn hold_until(tx: &mut Tx, tenant: Uuid, b: &Doc) -> Result<Option<crate::Instant>> {
     let minutes: Option<i64> = sqlx::query_scalar(
         "select coalesce(sv.bpay_hold_minutes, (select bpay_hold_minutes from e_booking_settings where tenant_id = $1 limit 1)) \
@@ -353,26 +420,38 @@ async fn hold_until(tx: &mut Tx, tenant: Uuid, b: &Doc) -> Result<Option<crate::
     })
 }
 
+/// The deposit's state in the guest's words (the page's and the mail's): to pay, paid, or over.
+fn shown(payment: &Doc, payable: bool) -> &'static str {
+    match s(payment, "status").unwrap_or_default() {
+        "Captured" => "Paid",
+        _ if payable => "Initiated",
+        "Expired" => "Expired",
+        "Failed" => "Failed",
+        _ => "Cancelled",
+    }
+}
+
 /// What a guest sees of their booking's deposit: how much, the way to pay it while it is due, and
-/// until when (`pay_by`: the earlier of the hold and the request's expiry while the time is held, the
-/// request's expiry once it was released).
-pub async fn guest_view(ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<Value> {
-    let Some(pr) = id(b, "bpay_payment_request") else { return Ok(Value::Null) };
-    let row: Option<(String, Option<String>, Option<String>, Option<crate::Instant>)> =
-        sqlx::query_as("select status, currency_code, payment_url, expires_at from e_payment_request where tenant_id = $1 and id = $2")
-            .bind(ctx.tenant)
-            .bind(pr)
-            .fetch_optional(&mut **tx)
-            .await?;
-    let Some((status, currency, url, expires)) = row else { return Ok(Value::Null) };
-    let pay_by = match (status.as_str(), s(b, "status")) {
-        ("Initiated", Some("Pending")) => [expires, hold_until(tx, ctx.tenant, b).await?].into_iter().flatten().min(),
-        ("Initiated", Some("Expired")) => expires,
+/// until when (`pay_by`: the earlier of the hold and the page's end while the time is held, the
+/// page's end once it was released).
+pub async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<Value> {
+    let Some(pi) = id(b, "bpay_payment") else { return Ok(Value::Null) };
+    let sctx = sys(ctx);
+    let Ok(payment) = k.get_tx(&sctx, tx, "PaymentIntent", pi, false).await else { return Ok(Value::Null) };
+    let payable = LIVE.contains(&s(&payment, "status").unwrap_or_default()) && payment.get("closing").is_none_or(Value::is_null);
+    let expires = time(&payment, "expires_at");
+    let pay_by = match (payable, s(b, "status")) {
+        (true, Some("Pending")) => [expires, hold_until(tx, ctx.tenant, b).await?].into_iter().flatten().min(),
+        (true, Some("Expired")) => expires,
         _ => None,
     };
+    let currency = match id(&payment, "currency") {
+        Some(c) => k.get_tx(&sctx, tx, "Currency", c, false).await.ok().and_then(|c| c.get("code").cloned()),
+        None => None,
+    };
     Ok(json!({
-        "amount": money(d(b, "bpay_deposit")), "currency": currency, "status": status,
-        "payment_url": if status == "Initiated" { url } else { None }, "kept": b.get("bpay_kept"),
+        "amount": money(d(b, "bpay_deposit")), "currency": currency, "status": shown(&payment, payable),
+        "payment_url": if payable { payment.get("pay_url").cloned() } else { None }, "kept": b.get("bpay_kept"),
         "pay_by": pay_by.map(crate::ts),
     }))
 }
@@ -382,6 +461,15 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::str::FromStr;
+
+    #[test]
+    fn the_page_stays_open_at_least_as_long_as_the_provider_needs() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let hold = now + Duration::minutes(10);
+        assert_eq!(page_until(now, Some(hold), Some(30)), Some(now + Duration::minutes(30)), "a ten-minute hold, a thirty-minute page");
+        assert_eq!(page_until(now, Some(hold), Some(5)), Some(hold));
+        assert_eq!(page_until(now, None, Some(30)), None, "no hold: the account's own");
+    }
 
     #[test]
     fn the_terms_keep_their_share_only_late() {

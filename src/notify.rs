@@ -191,7 +191,8 @@ async fn email_guest(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc, kind: Guest, s
     let manage = st.manage_link(&root, &token);
     let ics_url = st.absolute(&format!("{root}/manage/{token}/booking.ics"));
     let tz = guest_zone(b, ctx);
-    let deposit = if ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE) { crate::payments::guest_view(ctx, tx, b).await? } else { Value::Null };
+    let deposit =
+        if ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE) { crate::payments::guest_view(k, ctx, tx, b).await? } else { Value::Null };
     let payable = deposit["status"] == "Initiated";
     let template = template_for(kind, payable);
     let mut values = json!({
