@@ -2414,6 +2414,9 @@ async fn guest_never_matched() {
     let a = t.admin.clone();
     let ist: Tz = "Asia/Kolkata".parse().unwrap();
     let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    // With a company, so that ERP's matching (a staff booking's) is there to be wrongly reached.
+    let inr = t.find_one("Currency", json!({"code": "INR"})).await;
+    t.insert(&a, "Company", json!({"company_name": "Match Clinic", "abbr": "MC", "default_currency": inr["id"]})).await;
     t.insert(&a, "BookingSettings", json!({"public_page": true, "min_notice_minutes": 0, "max_advance_days": 60, "slot_interval_minutes": 60})).await;
     let every: Vec<Value> = WEEK.iter().map(|d| json!({"weekday": d, "start_time": "09:00", "end_time": "18:00"})).collect();
     let staff =
