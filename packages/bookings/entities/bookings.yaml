@@ -109,9 +109,8 @@
     - {name: calendar, type: data, max_length: 64, label: Working Calendar, description: "A working calendar (Admin, Calendars): when set, its open time (holidays and dated changes included) replaces the working hours below"}
     - {name: working_hours, type: table, of: BookingWorkingHour}
     - {name: feed_version, type: int, default: 1, read_only: true, hidden: true, no_copy: true}
-    - {name: outside_calendar, type: secret, description: "The address of a calendar of theirs in iCalendar format: Google Calendar's secret address in iCal format, Outlook's published ICS link, an iCloud or Nextcloud subscription link. When it says they are busy, guests are not offered that time; nothing else is read or kept"}
-    - {name: outside_calendar_read, type: datetime, read_only: true, no_copy: true, description: "When it was last read. It is read every quarter of an hour"}
-    - {name: outside_calendar_error, type: data, read_only: true, no_copy: true, label: Outside Calendar Problem, description: "Why the last reading failed, or what in it could not be read. What was read before still counts"}
+    - {name: outside_calendar_read, type: datetime, read_only: true, no_copy: true, description: "When this person's busy times were last read from their calendars in the Mail, Chat and Calendar app (every quarter of an hour, and when they change)"}
+    - {name: outside_calendar_error, type: data, read_only: true, no_copy: true, label: Outside Calendar Problem, description: "Why the last reading failed. What was read before still counts"}
     - {name: outside_calendar_tried, type: datetime, read_only: true, hidden: true, no_copy: true}
   actions:
     - name: calendar_feed
@@ -134,7 +133,7 @@
   form:
     - {label: Staff, fields: [display_name, email, time_zone, active, location, bio]}
     - {label: Working Hours, fields: [calendar, working_hours]}
-    - {label: Outside Calendar, fields: [outside_calendar, outside_calendar_read, outside_calendar_error]}
+    - {label: Calendar, fields: [outside_calendar_read, outside_calendar_error]}
   list: {columns: [display_name, email, time_zone, active], sort: display_name asc}
 
 - name: StaffTimeOff

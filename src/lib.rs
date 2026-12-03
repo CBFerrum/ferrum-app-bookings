@@ -14,12 +14,12 @@
 
 mod booking;
 mod calendar;
+mod calendar_sync;
 mod departures;
 pub mod engine;
 mod ics;
 mod keys;
 mod notify;
-mod outside;
 mod payments;
 mod reports;
 mod series;
@@ -71,7 +71,9 @@ pub fn register(hooks: &mut HookRegistry) {
         .add_site("bookings", site)
         .add_event_sink(Arc::new(departures::Departures))
         // Payments' events about deposits (the sink itself looks only where Booking Deposits is installed).
-        .add_event_sink(Arc::new(payments::DepositEvents));
+        .add_event_sink(Arc::new(payments::DepositEvents))
+        // Comms' word that a person's busy times changed (the sink looks only where `bookings_comms` is installed).
+        .add_event_sink(Arc::new(calendar_sync::BusyChanged));
     // The connector with Payments: only where Booking Deposits is installed.
     hooks.scoped(&[payments::PACKAGE.to_string()], |h| {
         h.register("Booking", Arc::new(payments::BookingHook));
@@ -110,8 +112,8 @@ pub async fn maintenance_at(k: &Kernel, tenant: Uuid, now: Instant) -> Result<()
             first_error.get_or_insert(e);
         }
     }
-    if let Err(e) = outside::read_due(k, tenant, schema, now).await {
-        tracing::warn!(%tenant, "outside calendars: {e}");
+    if let Err(e) = calendar_sync::read_due(k, tenant, schema, now).await {
+        tracing::warn!(%tenant, "staff calendars: {e}");
         first_error.get_or_insert(e);
     }
     first_error.map_or(Ok(()), Err)
@@ -170,7 +172,20 @@ mod tests {
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
         let comms: Vec<&str> = catalog.package(crate::video::PACKAGE).unwrap().manifest.uses.iter().map(|u| u.capability.as_str()).collect();
-        assert_eq!(comms, [crate::video::OPEN, crate::video::RESCHEDULE, crate::video::GUEST_LINK, crate::video::END, "comms.communication.create"]);
+        assert_eq!(
+            comms,
+            [
+                crate::video::OPEN,
+                crate::video::RESCHEDULE,
+                crate::video::GUEST_LINK,
+                crate::video::END,
+                "comms.communication.create",
+                "comms.calendar.list",
+                "comms.calendar.busy",
+                "comms.calendar_event.create",
+                "comms.calendar_event.update"
+            ]
+        );
         // What it asks of ERP, too.
         let own: Vec<(&str, &str)> = catalog.package("bookings").unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
         assert_eq!(own, [(crate::booking::CUSTOMER_FOR, "^0.2")]);

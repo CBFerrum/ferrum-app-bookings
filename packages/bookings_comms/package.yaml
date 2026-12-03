@@ -11,8 +11,13 @@ uses:
   - {capability: comms.record_meeting.guest_link, version: ">=0.14.0, <1"}
   - {capability: comms.record_meeting.end, version: ">=0.14.0, <1"}
   - {capability: comms.communication.create, version: ">=0.13.5, <1"}
+  - {capability: comms.calendar.list, version: ">=0.15.0, <1"}
+  - {capability: comms.calendar.busy, version: ">=0.15.0, <1"}
+  - {capability: comms.calendar_event.create, version: ">=0.15.0, <1"}
+  - {capability: comms.calendar_event.update, version: ">=0.15.0, <1"}
 
 overlays:
   - entity: Booking
     ops:
       - {op: add_field, column: true, field: {name: bcm_meeting, type: link, to: RecordMeeting, read_only: true, hidden: true, no_copy: true, label: Meeting}}
+      - {op: add_field, column: true, field: {name: bcm_event, type: link, to: CalendarEvent, read_only: true, hidden: true, no_copy: true, label: Calendar Event}}

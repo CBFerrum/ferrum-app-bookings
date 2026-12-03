@@ -207,28 +207,6 @@ fn all_starts(slots: &Value) -> Vec<String> {
     slots["days"].as_array().unwrap().iter().flat_map(|d| d["slots"].as_array().unwrap().iter()).map(|s| s["start"].as_str().unwrap().to_string()).collect()
 }
 
-/// A stand-in for an outside calendar's address, on this machine: answers each request with the
-/// status and calendar it holds at the time, and counts the requests.
-async fn calendar_stand_in(calendar: Arc<std::sync::Mutex<(u16, String)>>) -> (String, Arc<AtomicU32>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/calendar.ics", listener.local_addr().unwrap());
-    let hits = Arc::new(AtomicU32::new(0));
-    let counted = hits.clone();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = vec![0u8; 8192];
-            let _ = sock.read(&mut buf).await;
-            counted.fetch_add(1, Ordering::SeqCst);
-            let (status, body) = calendar.lock().unwrap().clone();
-            let answer = format!("HTTP/1.1 {status} X\r\nContent-Type: text/calendar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = sock.write_all(answer.as_bytes()).await;
-            let _ = sock.shutdown().await;
-        }
-    });
-    (url, hits)
-}
-
 fn messages(e: &Error) -> String {
     match e {
         Error::Validation(list) => list.iter().map(|f| format!("{}: {}", f.field, f.message)).collect::<Vec<_>>().join(" | "),
@@ -466,54 +444,7 @@ async fn scenario() {
     }
     assert!(matches!(t.site("GET", &slots_path(Uuid::now_v7(), d, d, "UTC"), None).await, Err(Error::NotFound(_))));
 
-    // ───────────── outside calendars (FERRUM-BOOKINGS-004) ─────────────
-    // Asha's own calendar elsewhere, read by its iCalendar address: the dentist from 10:00 to 11:00
-    // on day d, a reminder marked free at noon, and a conference all of d1.
-    let ics_at = |t: DateTime<Utc>| t.format("%Y%m%dT%H%M%SZ").to_string();
-    let event = |uid: &str, from: DateTime<Utc>, to: DateTime<Utc>, more: &str| {
-        format!("BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:Private\r\n{more}END:VEVENT\r\n", ics_at(from), ics_at(to))
-    };
-    let feed = |events: String| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//elsewhere//EN\r\n{events}END:VCALENDAR\r\n");
-    let conference =
-        format!("BEGIN:VEVENT\r\nUID:conf\r\nDTSTART;VALUE=DATE:{}\r\nDTEND;VALUE=DATE:{}\r\nEND:VEVENT\r\n", d1.format("%Y%m%d"), d2.format("%Y%m%d"));
-    let dentist = event("dentist", at(d, "10:00"), at(d, "11:00"), "");
-    let reminder = event("reminder", at(d, "12:00"), at(d, "12:30"), "TRANSP:TRANSPARENT\r\n");
-    let calendar = Arc::new(std::sync::Mutex::new((200u16, feed(format!("{dentist}{reminder}{conference}")))));
-    let (url, hits) = calendar_stand_in(calendar.clone()).await;
-    t.update(&manager, "BookingStaff", asha_id, json!({"outside_calendar": url})).await;
-    assert_eq!(t.get("BookingStaff", asha_id).await["outside_calendar"], json!(true), "the address is a secret: it opens her calendar");
-    let now = Utc::now();
-    t.maintain(now).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    let read = t.get("BookingStaff", asha_id).await;
-    assert!(read["outside_calendar_read"].is_string() && read["outside_calendar_error"].is_null(), "{read:?}");
-    // The massage's 15 minutes after it count too, so 09:00 goes with the dentist's hour.
-    let without_dentist: Vec<&str> = asha_day.iter().copied().filter(|h| !["09:00", "09:30", "10:00", "10:30"].contains(h)).collect();
-    let asha_sid = sid(&asha);
-    let asha_on = |from: NaiveDate, to: NaiveDate| {
-        let (t, who, path) = (&t, &asha_sid, slots_path(massage_id, from, to, "Asia/Kolkata"));
-        async move { times_for(&t.get_pub(&path).await, who) }
-    };
-    assert_eq!(asha_on(d, d1).await, without_dentist, "nothing on the conference day; the free reminder is free");
-    assert_eq!(t.scalar("select count(*) from bookings_outside_busy where tenant_id = $1 and staff = $2", Some(asha_id)).await, 2, "times only");
-    t.maintain(now + Duration::minutes(5)).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "read every quarter of an hour");
-    // Unreadable, it says why, and what was read before still counts.
-    calendar.lock().unwrap().0 = 500;
-    t.maintain(now + Duration::minutes(16)).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert_eq!(t.get("BookingStaff", asha_id).await["outside_calendar_error"], json!("it answered 500 Internal Server Error"));
-    assert_eq!(asha_on(d, d).await, without_dentist);
-    // The dentist cancelled: read again, the hour is offered once more.
-    *calendar.lock().unwrap() = (200, feed(conference.clone()));
-    t.maintain(now + Duration::minutes(32)).await;
-    assert_eq!(asha_on(d, d).await, asha_day);
-    assert!(t.get("BookingStaff", asha_id).await["outside_calendar_error"].is_null());
-    // The address taken off her record, the conference no longer counts.
-    t.update(&manager, "BookingStaff", asha_id, json!({"outside_calendar": null})).await;
-    t.maintain(now + Duration::minutes(33)).await;
-    assert_eq!(asha_on(d1, d1).await, asha_day);
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    // Outside calendars: Comms' calendars through bookings_comms (S2-B2: busy_from_comms_hides_slots and the tests beside it).
 
     // ───────────── internal booking, buffers, fair choice of staff ─────────────
     let meera = t.insert(&manager, "Customer", json!({"customer_name": "Meera Iyer", "customer_type": "Individual", "email": "meera@example.test"})).await;
@@ -1208,52 +1139,7 @@ async fn scenario() {
     assert!(t.k.insert(&manager, "Booking", obj(session_with(&leaving, on(6, 11)))).await.is_err(), "no more bookings");
     assert_eq!(t.get("Booking", uid(&kept)).await["status"], json!("Confirmed"), "what a guest was promised stays, for a person to move");
 
-    // ───────────── her calendar elsewhere becomes busy at a booked time (FEO-032) ─────────────
-    // Lou's booking is marked, Asha is told, and Lou's page says it may need another time. Moved, nothing
-    // is left to resolve; busy at the new time too, it is marked again; kept, it is not marked again.
-    t.update(&manager, "BookingSettings", settings_id, json!({"public_page": true})).await;
-    let week_on = d + Duration::days(7);
-    let open = times_for(&t.get_pub(&slots_path(massage_id, week_on, week_on, "Asia/Kolkata")).await, &sid(&asha));
-    let (first, last) = (open.first().cloned().expect("Asha is free that day"), open.last().cloned().unwrap());
-    let lou = t.book(massage_body("Lou Gray", at(week_on, &first), Some(&sid(&asha)))).await.unwrap();
-    let lou_token = lou["token"].as_str().unwrap().to_string();
-    let lou_id = uid(&t.find_one("Booking", json!({"guest_email": "lou@example.test"})).await);
-    let busy_at = |hhmm: &str| {
-        let busy = event("elsewhere", at(week_on, hhmm), at(week_on, hhmm) + Duration::hours(1), "");
-        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//elsewhere//EN\r\n{busy}END:VCALENDAR\r\n")
-    };
-    *calendar.lock().unwrap() = (200, busy_at(&first));
-    t.update(&manager, "BookingStaff", asha_id, json!({"outside_calendar": url.clone()})).await;
-    let later = Utc::now();
-    t.maintain(later + Duration::hours(1)).await;
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(true), "marked");
-    let told = "select count(*) from notification where tenant_id = $1 and user_id = $2 and title like 'Clashes with your calendar%'";
-    assert_eq!(t.scalar(told, Some(asha_user.user)).await, 1, "Asha is told");
-    let view = t.get_pub(&format!("/manage/{lou_token}")).await;
-    assert_eq!((view["booking"]["clash"].clone(), view["booking"]["can_reschedule"].clone()), (json!(true), json!(true)), "{view}");
-    // Free again elsewhere, the mark goes; busy again, it comes back.
-    *calendar.lock().unwrap() = (200, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//elsewhere//EN\r\nEND:VCALENDAR\r\n".to_string());
-    t.maintain(later + Duration::minutes(80)).await;
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(false), "the calendar is free again");
-    *calendar.lock().unwrap() = (200, busy_at(&first));
-    t.maintain(later + Duration::minutes(100)).await;
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(true));
-    assert_eq!(t.scalar(told, Some(asha_user.user)).await, 2);
-    t.post_pub(&format!("/manage/{lou_token}/reschedule"), json!({"start_time": rfc(at(week_on, &last))})).await.unwrap();
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(false), "moved to a free time");
-    assert_eq!(t.get_pub(&format!("/manage/{lou_token}")).await["booking"]["clash"], json!(false));
-    *calendar.lock().unwrap() = (200, busy_at(&last));
-    t.maintain(later + Duration::hours(2)).await;
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(true), "the new time clashes");
-    assert_eq!(t.scalar(told, Some(asha_user.user)).await, 3);
-    t.act(&manager, "Booking", lou_id, "keep_despite_clash", json!({})).await;
-    let kept = t.get("Booking", lou_id).await;
-    assert!(kept["outside_clash"] == json!(false) && kept["outside_clash_kept"].is_string(), "{kept:?}");
-    t.maintain(later + Duration::hours(3)).await;
-    assert_eq!(t.get("Booking", lou_id).await["outside_clash"], json!(false), "kept stays kept");
-    assert_eq!(t.scalar(told, Some(asha_user.user)).await, 3, "and Asha is not told again");
-    assert!(t.k.run_action(&manager, "Booking", lou_id, "keep_despite_clash", json!({})).await.is_err(), "nothing to keep");
-    t.update(&manager, "BookingStaff", asha_id, json!({"outside_calendar": null})).await;
+    // A booked time that becomes busy elsewhere (FEO-032): busy_changed_marks_a_clash.
     t.update(&manager, "BookingSettings", settings_id, json!({"public_page": false})).await;
 
     // Writes are throttled per address and workspace, counted in the database for every replica.
@@ -3559,5 +3445,170 @@ fn guest_mail_goes_through_comms_create_once() {
         let receipts: Vec<_> = receipts_of(&t).await.into_iter().filter(|r| r.1 == "comms.communication.create").collect();
         assert_eq!(receipts.len(), 1, "asked once, under the notice's key");
         assert!(receipts[0].2.contains("booking-mail:"), "{receipts:?}");
+    });
+}
+
+// ───────────── S2-B2: staff calendars through Comms ─────────────
+
+/// Noor's own calendar in Comms (made when she has none yet): its id.
+async fn noor_calendar(t: &T, slug: &str) -> Uuid {
+    let owner = format!("noor@{slug}.test");
+    if let Some(c) = t.list(&t.admin, "Calendar", json!([["owner", "=", owner.clone()]])).await.unwrap().first() {
+        return uid(c);
+    }
+    uid(&t.insert(&t.admin, "Calendar", json!({"calendar_name": "Noor", "owner": owner})).await)
+}
+
+/// Something of Noor's own in Comms that makes her busy, three days ahead from `from` to `to`.
+async fn noor_busy(t: &T, slug: &str, from: &str, to: &str) -> Uuid {
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let cal = noor_calendar(t, slug).await;
+    uid(&t
+        .insert(
+            &t.admin,
+            "CalendarEvent",
+            json!({"subject": "Dentist", "calendar": cal.to_string(), "owner": format!("noor@{slug}.test"),
+            "starts_at": rfc(local(ist, day, from)), "ends_at": rfc(local(ist, day, to))}),
+        )
+        .await)
+}
+
+/// Noor's offered times three days ahead for `svc`.
+async fn noor_times(t: &T, svc: Uuid) -> Vec<String> {
+    let ist: Tz = "Asia/Kolkata".parse().unwrap();
+    let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+    let noor = t.find_one("BookingStaff", json!({"display_name": "Noor"})).await;
+    times_for(&t.get_pub(&format!("/slots?service={svc}&from={day}&to={day}&time_zone=Asia/Kolkata")).await, &sid(&noor))
+}
+
+/// The booking's event in Noor's calendar.
+async fn event_of(t: &T, b: Uuid) -> Vec<Doc> {
+    t.list(&t.admin, "CalendarEvent", json!([["reference_entity", "=", "Booking"], ["reference_id", "=", b.to_string()]])).await.unwrap()
+}
+
+#[test]
+fn a_confirmed_booking_is_in_the_staff_calendar_once() {
+    run(async {
+        let (t, a, svc) = meet_world("calonce", &["bookings_comms"], true).await;
+        noor_calendar(&t, "calonce").await;
+        let b = meet_book(&t, svc, "10:00", "Ana").await;
+        let ev = event_of(&t, uid(&b)).await;
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0]["owner"].clone(), ev[0]["locked"].clone()), (json!("noor@calonce.test"), json!(true)));
+        assert!(ev[0].get("free").is_none_or(|f| f == &json!(false)), "busy for colleagues");
+        assert_eq!((instant(&ev[0]["starts_at"]), instant(&ev[0]["ends_at"])), (instant(&b["start_time"]), instant(&b["end_time"])));
+        t.update(&a, "Booking", uid(&b), json!({"notes": "Bring the X-ray"})).await;
+        assert_eq!(event_of(&t, uid(&b)).await.len(), 1, "no second event");
+        let updates = receipts_of(&t).await.into_iter().filter(|r| r.1 == "comms.calendar_event.update").count();
+        assert_eq!(updates, 0, "nothing changed that the event shows");
+    });
+}
+
+#[test]
+fn a_rescheduled_booking_moves_its_event() {
+    run(async {
+        let (t, a, svc) = meet_world("calmove", &["bookings_comms"], true).await;
+        noor_calendar(&t, "calmove").await;
+        let b = meet_book(&t, svc, "10:00", "Bo").await;
+        let ist: Tz = "Asia/Kolkata".parse().unwrap();
+        let day = Utc::now().with_timezone(&ist).date_naive() + Duration::days(3);
+        t.act(&a, "Booking", uid(&b), "reschedule", json!({"start_time": rfc(local(ist, day, "12:00"))})).await;
+        let ev = event_of(&t, uid(&b)).await;
+        assert_eq!((ev.len(), t.get("Booking", uid(&b)).await["bcm_event"].clone()), (1, ev[0]["id"].clone()), "the same event");
+        assert_eq!(instant(&ev[0]["starts_at"]), local(ist, day, "12:00"));
+    });
+}
+
+#[test]
+fn a_cancelled_booking_cancels_its_event() {
+    run(async {
+        let (t, a, svc) = meet_world("calcancel", &["bookings_comms"], true).await;
+        noor_calendar(&t, "calcancel").await;
+        let b = meet_book(&t, svc, "10:00", "Cy").await;
+        t.act(&a, "Booking", uid(&b), "cancel_booking", json!({})).await;
+        let ev = event_of(&t, uid(&b)).await;
+        assert_eq!((ev.len(), ev[0]["status"].clone()), (1, json!("Cancelled")), "updated, not deleted");
+        // Restored: the same event, Confirmed again.
+        let ctx = Ctx::system(t.tenant, t.k.registry.schema(t.tenant).await.unwrap());
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        t.k.update_tx(&ctx, &mut tx, "Booking", uid(&b), obj(json!({"status": "Confirmed"})), None).await.unwrap();
+        tx.commit().await.unwrap();
+        let ev = event_of(&t, uid(&b)).await;
+        assert_eq!((ev.len(), ev[0]["status"].clone()), (1, json!("Confirmed")));
+    });
+}
+
+#[test]
+fn busy_from_comms_hides_slots() {
+    run(async {
+        let (t, _a, svc) = meet_world("calbusy", &["bookings_comms"], true).await;
+        let noor = uid(&t.find_one("BookingStaff", json!({"display_name": "Noor"})).await);
+        assert!(noor_times(&t, svc).await.contains(&"10:00".to_string()), "free before");
+        noor_busy(&t, "calbusy", "10:00", "11:00").await;
+        t.maintain(Utc::now()).await;
+        assert!(!noor_times(&t, svc).await.contains(&"10:00".to_string()), "busy in Comms: not offered");
+        assert_eq!(t.scalar("select count(*) from bookings_outside_busy where tenant_id = $1 and staff = $2", Some(noor)).await, 1);
+        let read = t.get("BookingStaff", noor).await;
+        assert!(read["outside_calendar_read"].is_string() && read["outside_calendar_error"].is_null(), "{read:?}");
+    });
+}
+
+#[test]
+fn busy_changed_marks_a_clash() {
+    run(async {
+        let (t, a, svc) = meet_world("calclash", &["bookings_comms"], true).await;
+        noor_calendar(&t, "calclash").await;
+        let b = meet_book(&t, svc, "14:00", "Di").await;
+        t.maintain(Utc::now()).await;
+        assert_eq!(t.get("Booking", uid(&b)).await["outside_clash"], json!(false));
+        noor_busy(&t, "calclash", "14:00", "15:00").await;
+        // Comms says her busy times changed: read at once, not at the next quarter hour.
+        while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+        assert_eq!(t.get("Booking", uid(&b)).await["outside_clash"], json!(true), "marked");
+        let told = "select count(*) from notification where tenant_id = $1 and title like 'Clashes with your calendar%' and $2::uuid is null";
+        assert_eq!(t.scalar(told, None).await, 1, "Noor is told once");
+        while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+        assert_eq!(t.scalar(told, None).await, 1, "an event heard twice is read once");
+        t.act(&a, "Booking", uid(&b), "keep_despite_clash", json!({})).await;
+        let kept = t.get("Booking", uid(&b)).await;
+        assert!(kept["outside_clash"] == json!(false) && kept["outside_clash_kept"].is_string(), "{kept:?}");
+        t.maintain(Utc::now() + Duration::minutes(20)).await;
+        assert_eq!(t.get("Booking", uid(&b)).await["outside_clash"], json!(false), "kept stays kept");
+    });
+}
+
+#[test]
+fn the_bookings_own_event_never_marks_a_clash() {
+    run(async {
+        let (t, _a, svc) = meet_world("calown", &["bookings_comms"], true).await;
+        noor_calendar(&t, "calown").await;
+        let b = meet_book(&t, svc, "10:00", "Eve").await;
+        assert_eq!(event_of(&t, uid(&b)).await.len(), 1, "the booking is in her calendar");
+        t.maintain(Utc::now()).await;
+        assert_eq!(t.get("Booking", uid(&b)).await["outside_clash"], json!(false), "its own event is not a clash");
+    });
+}
+
+#[test]
+fn a_staff_member_without_a_calendar_has_no_outside_busy() {
+    run(async {
+        let (t, _a, _svc) = meet_world("calnone", &["bookings_comms"], true).await;
+        let noor = uid(&t.find_one("BookingStaff", json!({"display_name": "Noor"})).await);
+        t.maintain(Utc::now()).await;
+        assert_eq!(t.scalar("select count(*) from bookings_outside_busy where tenant_id = $1 and staff = $2", Some(noor)).await, 0);
+        assert!(t.get("BookingStaff", noor).await["outside_calendar_error"].is_null());
+    });
+}
+
+#[test]
+fn without_comms_booking_works_without_outside_busy() {
+    run(async {
+        let (t, _a, svc) = meet_world("calbare", &[], true).await;
+        let b = meet_book(&t, svc, "10:00", "Fay").await;
+        t.maintain(Utc::now()).await;
+        assert_eq!(b["status"], json!("Confirmed"));
+        assert_eq!(t.scalar("select count(*) from bookings_outside_busy where tenant_id = $1 and $2::uuid is null", None).await, 0);
+        assert!(event_of(&t, uid(&b)).await.is_empty(), "no event written");
     });
 }

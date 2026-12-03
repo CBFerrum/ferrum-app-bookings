@@ -639,7 +639,8 @@ impl DocHook for BookingHook {
             }
         }
         // Last: the booking's video meeting, once its status is final (a booking waiting for its deposit has none).
-        crate::video::sync(hc, doc, old).await
+        crate::video::sync(hc, doc, old).await?;
+        crate::calendar_sync::event(hc, doc, old).await
     }
 
     async fn before_delete(&self, _hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {

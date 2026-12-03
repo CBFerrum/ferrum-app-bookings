@@ -28,11 +28,6 @@ hex = "0.4"
 hmac = "0.12"
 rand = "0.9"
 base64 = "0.22"
-# Staff members' outside calendars, read by their iCalendar addresses: parsed, and recurring
-# events expanded (with time zones and exceptions), by a mature crate rather than by hand.
-icalendar = { version = "0.17", default-features = false, features = ["parser", "recurrence", "chrono-tz"] }
-# Reading them through the kernel's vetted client.
-reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 # Meetings and guest mail are Comms' operations, asked through the gate: the tests register the real app to answer them.
