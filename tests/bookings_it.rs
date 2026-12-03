@@ -3135,7 +3135,11 @@ async fn deposits_through_payments() {
             t.act(cashier, "PaymentIntent", pi, "mark_received", json!({"amount": "300", "reference": format!("TRF-{b}")})).await;
         }
     };
-    let events = || async { t.k.dispatch_outbox_once().await.expect("events") };
+    // Payments' jobs run (what it records after a capture), then every event is delivered.
+    let events = || async {
+        run_jobs(&t.k).await;
+        while t.k.dispatch_outbox_once().await.expect("events") > 0 {}
+    };
     let status = |b: Uuid| {
         let t = &t;
         async move { t.get("Booking", b).await["status"].as_str().unwrap().to_string() }
