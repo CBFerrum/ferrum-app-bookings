@@ -1241,6 +1241,12 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
             p.manifest.uses.retain(|u| u.capability != "payments.payment_intent.create");
         }
     }
+    // A Booking Deposits that may not read Payments' records: they are read through the gate or not at all.
+    if extra.contains(&"no_payment_read") {
+        for p in ours.iter_mut().filter(|p| p.name() == "bookings_payments") {
+            p.manifest.uses.retain(|u| !u.capability.ends_with(".read"));
+        }
+    }
     // Booking Memberships that may not ask Finance: the gate refuses the call as it does where Finance cannot answer.
     if extra.contains(&"finance_refused") {
         for p in ours.iter_mut().filter(|p| p.name() == "bookings_memberships") {
@@ -1317,8 +1323,12 @@ async fn boot_with(slug: &str, extra: &[&str], mailer: Option<Arc<dyn ferrum_ker
     ferrum_domain::maintenance(&k).await.expect("partitions");
     let mut installed = vec!["bookings".to_string()];
     // Markers of the catalog, not packages.
-    installed
-        .extend(extra.iter().filter(|p| !["finance_refused", "no_payment_use"].contains(*p)).map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()));
+    installed.extend(
+        extra
+            .iter()
+            .filter(|p| !["finance_refused", "no_payment_use", "no_payment_read"].contains(*p))
+            .map(|p| if *p == "comms_app" { "comms" } else { p }.to_string()),
+    );
     let tenant = k
         .create_tenant(NewTenant {
             slug: slug.into(),
@@ -4266,6 +4276,22 @@ fn without_payments_a_deposit_service_is_not_bookable_online() {
         let (t2, _a2, _account2, svc2, _c2) = deposit_world("noacct", &[], false).await;
         let v = t2.book(deposit_body(svc2, "10:00")).await.expect("booked");
         assert_eq!(v["booking"]["status"], json!("Confirmed"));
+    });
+}
+
+#[test]
+fn deposits_read_payments_only_through_its_operations() {
+    run(async {
+        // B1: the deposit's account and payment are Payments' records, read through its operations. Without the uses of
+        // its read operations the gate refuses them, so a deposit cannot be asked for and the booking is refused (a read
+        // of Payments' table would have gone through).
+        let (t, _a, _account, svc, _cashier) = deposit_world("noread", &["no_payment_read"], true).await;
+        assert!(t.site("POST", "/book", Some(deposit_body(svc, "10:00"))).await.is_err(), "Payments' account is not read past its operation");
+        assert_eq!(t.scalar("select count(*) from e_booking where tenant_id = $1 and $2::uuid is null", None).await, 0);
+        // With them, the same booking waits for its deposit, and the guest's page reads the payment through the gate.
+        let (t, _a, _account, svc, _cashier) = deposit_world("read", &[], true).await;
+        let v = t.book(deposit_body(svc, "10:00")).await.expect("booked");
+        assert_eq!((v["booking"]["status"].clone(), v["booking"]["deposit"]["status"].clone()), (json!("Pending"), json!("Initiated")));
     });
 }
 

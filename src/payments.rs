@@ -28,6 +28,10 @@ pub(crate) const PACKAGE: &str = "bookings_payments";
 pub(crate) const CREATE: &str = "payments.payment_intent.create";
 pub(crate) const VOID: &str = "payments.payment_intent.void";
 pub(crate) const REFUND: &str = "payments.payment_intent.refund";
+/// Payments' records are read through its operations, never its tables, and its rows are never locked from here: the
+/// booking's own row lock serialises Bookings' follow, settle and upkeep.
+pub(crate) const READ_INTENT: &str = "payments.payment_intent.read";
+pub(crate) const READ_ACCOUNT: &str = "payments.payment_account.read";
 
 /// Who claims Payments' events here (`outbox::first_time`).
 const CONSUMER: &str = "bookings.deposits";
@@ -39,6 +43,12 @@ const ENDED: [&str; 3] = ["Voided", "Expired", "Failed"];
 /// Payments' operation `capability` on `input`, as Bookings, for `ctx`'s person, in `tx`, once per `key`: its result.
 async fn call(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, input: Value, key: String) -> Result<Value> {
     Ok(k.call_tx(&crate::keys::handle(k)?, ctx, tx, &Invocation::new(capability, input).key(key)).await?.result)
+}
+
+/// A record of Payments' (`capability` is its read operation), as Bookings, in `tx`: no lock on its row.
+pub(crate) async fn read(k: &Kernel, ctx: &Ctx, tx: &mut Tx, capability: &str, id: Uuid) -> Result<Doc> {
+    let r = k.call_tx(&crate::keys::handle(k)?, &sys(ctx), tx, &Invocation::new(capability, json!({"id": id}))).await?.result;
+    r.as_object().cloned().ok_or_else(|| Error::internal(format!("Payments answered {capability} without the record")))
 }
 
 /// The id a result names under `field`.
@@ -124,7 +134,7 @@ async fn ask_deposit(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         return Err(Error::internal("nothing to ask for on the booking's invoice"));
     }
     // What the account's provider needs to know, read on the account (never its connection).
-    let acc = hc.kernel.get_tx(&sctx, hc.tx, "PaymentAccount", account, false).await?;
+    let acc = read(hc.kernel, hc.ctx, hc.tx, READ_ACCOUNT, account).await?;
     let precision = match id(&acc, "currency") {
         Some(c) => hc.kernel.get_tx(&sctx, hc.tx, "Currency", c, false).await?.get("precision").and_then(Value::as_i64).unwrap_or(2),
         None => 2,
@@ -159,7 +169,7 @@ async fn settle_with(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc, all_back: bo
     let sctx = sys(ctx);
     let engine = elevated(ctx);
     let booking = doc_id(doc)?;
-    let payment = k.get_tx(&sctx, tx, "PaymentIntent", pi, true).await?;
+    let payment = read(k, ctx, tx, READ_INTENT, pi).await?;
     let status = s(&payment, "status").unwrap_or_default().to_string();
     let invoice = id(doc, "sales_invoice").ok_or_else(|| Error::internal("a booking with a deposit without its invoice"))?;
     if LIVE.contains(&status.as_str()) {
@@ -237,7 +247,7 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::I
         Err(e) => return Err(e),
     };
     let Some(pi) = id(&b, "bpay_payment") else { return Ok(false) };
-    let payment = k.get_tx(ctx, tx, "PaymentIntent", pi, true).await?;
+    let payment = read(k, ctx, tx, READ_INTENT, pi).await?;
     let paid = s(&payment, "status") == Some("Captured");
     let ended = ENDED.contains(&s(&payment, "status").unwrap_or_default());
     let engine = elevated(ctx);
@@ -412,7 +422,7 @@ fn shown(payment: &Doc, payable: bool) -> &'static str {
 pub async fn guest_view(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<Value> {
     let Some(pi) = id(b, "bpay_payment") else { return Ok(Value::Null) };
     let sctx = sys(ctx);
-    let Ok(payment) = k.get_tx(&sctx, tx, "PaymentIntent", pi, false).await else { return Ok(Value::Null) };
+    let Ok(payment) = read(k, ctx, tx, READ_INTENT, pi).await else { return Ok(Value::Null) };
     let payable = LIVE.contains(&s(&payment, "status").unwrap_or_default()) && payment.get("closing").is_none_or(Value::is_null);
     let expires = time(&payment, "expires_at");
     let pay_by = match (payable, s(b, "status")) {

@@ -216,7 +216,16 @@ mod tests {
         // What it calls of Payments is what its package declares, at the versions it was built for.
         let uses: Vec<(&str, &str)> =
             catalog.package(payments::PACKAGE).unwrap().manifest.uses.iter().map(|u| (u.capability.as_str(), u.version.as_str())).collect();
-        assert_eq!(uses, [(payments::CREATE, "^0.1"), (payments::VOID, "^0.1"), (payments::REFUND, "^0.1")]);
+        assert_eq!(
+            uses,
+            [
+                (payments::CREATE, "^0.1"),
+                (payments::VOID, "^0.1"),
+                (payments::REFUND, "^0.1"),
+                (payments::READ_INTENT, "^0.1"),
+                (payments::READ_ACCOUNT, "^0.1")
+            ]
+        );
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));
         assert!(super::COMMS_CONNECTOR_MANIFEST.contains("packages: [bookings_comms]"));
         assert!(super::FORMS_CONNECTOR_MANIFEST.contains("packages: [bookings_forms]"));

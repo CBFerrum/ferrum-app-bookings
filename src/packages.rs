@@ -104,7 +104,7 @@ pub(crate) async fn pay_from_package(hc: &mut HookCtx<'_>, doc: &Doc, params: &V
 /// With Booking Deposits: a deposit payment that is open or was taken (the booking is being paid through Payments).
 async fn deposit_under_way(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<bool> {
     let (true, Some(pi)) = (ctx.schema.packages.iter().any(|p| p == crate::payments::PACKAGE), id(b, "bpay_payment")) else { return Ok(false) };
-    let payment = k.get_tx(&sys(ctx), tx, "PaymentIntent", pi, false).await?;
+    let payment = crate::payments::read(k, ctx, tx, crate::payments::READ_INTENT, pi).await?;
     let status = s(&payment, "status").unwrap_or_default();
     Ok(crate::payments::LIVE.contains(&status) || status == "Captured")
 }
