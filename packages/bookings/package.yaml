@@ -289,6 +289,17 @@ messages:
         inapp:
           title: "Deposit not paid, time released: {{ doc.service_name }} with {% if doc.guest_name %}{{ doc.guest_name }}{% else %}a guest{% endif %}"
           text: "{{ values.when }} · {{ doc.number }}"
+  - key: bookings.staff_deposit_reversed
+    label: "To staff: a deposit was taken back"
+    entity: Booking
+    category: operational
+    channels: [inapp]
+    values: [when]
+    languages:
+      en:
+        inapp:
+          title: "Deposit taken back: {{ doc.service_name }} with {% if doc.guest_name %}{{ doc.guest_name }}{% else %}a guest{% endif %}"
+          text: "{{ values.when }} · {{ doc.number }} · the payer's bank reversed the deposit: the booking still holds its time"
   - key: bookings.staff_reminder
     label: "To staff: a booking is coming up"
     entity: Booking

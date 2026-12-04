@@ -251,7 +251,7 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::I
     };
     let Some(pi) = id(&b, "bpay_payment") else { return Ok(false) };
     let payment = read(k, ctx, tx, READ_INTENT, pi).await?;
-    let paid = s(&payment, "status") == Some("Captured");
+    let paid = taken(&payment);
     let ended = ENDED.contains(&s(&payment, "status").unwrap_or_default());
     let engine = elevated(ctx);
     Ok(match (s(&b, "status").unwrap_or_default(), paid, ended) {
@@ -298,6 +298,11 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::I
     })
 }
 
+/// A payment that took the money and keeps it: Captured and not `late` (a late one, Payments gives back).
+fn taken(payment: &Doc) -> bool {
+    s(payment, "status") == Some("Captured") && !payment.get("late").is_some_and(|l| l.as_bool().unwrap_or(!l.is_null()))
+}
+
 /// Whether the booking's refund (`bpay_refund`) has left, as Payments reads it back.
 async fn refund_gone(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<bool> {
     let Some(refund) = id(b, "bpay_refund") else { return Ok(false) };
@@ -327,6 +332,14 @@ impl EventSink for DepositEvents {
             let mut tx = k.db.tenant_tx(ev.tenant_id).await?;
             if outbox::first_time(&mut tx, ev.tenant_id, CONSUMER, ev.id).await? {
                 follow(k, &ctx, &mut tx, booking, Utc::now()).await?;
+                // A deposit taken back by the payer's bank after the booking was confirmed: the booking keeps its time,
+                // and its staff member is told, once (this event is claimed once).
+                if topic == "intent_capture_reversed"
+                    && let Ok(b) = k.get_tx(&ctx, &mut tx, "Booking", booking, true).await
+                    && s(&b, "status") == Some("Confirmed")
+                {
+                    crate::notify::tell_staff(k, &ctx, &mut tx, &b, crate::notify::StaffNote::DepositReversed).await?;
+                }
             }
             tx.commit().await?;
             Ok(())
@@ -476,6 +489,18 @@ mod tests {
         assert_eq!(page_until(now, Some(hold), Some(30)), Some(now + Duration::minutes(30)), "a ten-minute hold, a thirty-minute page");
         assert_eq!(page_until(now, Some(hold), Some(5)), Some(hold));
         assert_eq!(page_until(now, None, Some(30)), None, "no hold: the account's own");
+    }
+
+    #[test]
+    fn a_late_capture_is_not_taken() {
+        let p = |v: Value| match v {
+            Value::Object(m) => m,
+            _ => Doc::new(),
+        };
+        assert!(taken(&p(json!({"status": "Captured", "late": false}))));
+        assert!(taken(&p(json!({"status": "Captured"}))));
+        assert!(!taken(&p(json!({"status": "Captured", "late": true}))), "Payments gives a late one back");
+        assert!(!taken(&p(json!({"status": "Awaiting Payer"}))));
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub enum StaffNote {
     Expired,
     /// A confirmed booking, or class session, is coming up.
     Reminder,
+    /// A confirmed booking's deposit was taken back by the payer's bank.
+    DepositReversed,
 }
 
 /// The messages for a change notice, from the booking's current state and whether anything was
@@ -169,6 +171,7 @@ fn staff_template(note: StaffNote) -> &'static str {
         StaffNote::Clash => "bookings.staff_clash",
         StaffNote::Expired => "bookings.staff_expired",
         StaffNote::Reminder => "bookings.staff_reminder",
+        StaffNote::DepositReversed => "bookings.staff_deposit_reversed",
     }
 }
 
@@ -780,6 +783,20 @@ mod tests {
         assert_eq!(change_messages("Expired", "Refunded", false), (Some(G::Refunded), None));
         assert_eq!(change_messages("Expired", "Returning", false), (Some(G::Returning), None), "being returned: not yet refunded");
         assert_eq!(change_messages("Confirmed", "Restored", false), (Some(G::Confirmed), Some(S::New)));
+    }
+
+    #[test]
+    fn every_template_named_here_is_the_packages() {
+        let pkgs = crate::packages().expect("packages");
+        let keys: Vec<&str> = pkgs.iter().filter(|p| p.name() == "bookings").flat_map(|p| p.manifest.messages.iter().map(|m| m.key.as_str())).collect();
+        use StaffNote as S;
+        for note in [S::New, S::AwaitsConfirmation, S::Rescheduled, S::Cancelled, S::SeatFilled, S::Clash, S::Expired, S::Reminder, S::DepositReversed] {
+            assert!(keys.contains(&staff_template(note)), "{note:?}");
+        }
+        use Guest as G;
+        for g in [G::Requested, G::Confirmed, G::Waitlisted, G::Rescheduled, G::Cancelled, G::Reminder, G::Expired, G::Refunded, G::Returning] {
+            assert!(keys.contains(&template_for(g, false)), "{g:?}");
+        }
     }
 
     #[test]
