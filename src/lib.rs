@@ -223,7 +223,8 @@ mod tests {
                 (payments::VOID, "^0.1"),
                 (payments::REFUND, "^0.1"),
                 (payments::READ_INTENT, "^0.1"),
-                (payments::READ_ACCOUNT, "^0.1")
+                (payments::READ_ACCOUNT, "^0.1"),
+                (payments::READ_REFUND, "^0.1")
             ]
         );
         assert!(super::CONNECTOR_MANIFEST.contains("packages: [bookings_payments]"));

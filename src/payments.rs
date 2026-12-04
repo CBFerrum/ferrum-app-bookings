@@ -32,6 +32,9 @@ pub(crate) const REFUND: &str = "payments.payment_intent.refund";
 /// booking's own row lock serialises Bookings' follow, settle and upkeep.
 pub(crate) const READ_INTENT: &str = "payments.payment_intent.read";
 pub(crate) const READ_ACCOUNT: &str = "payments.payment_account.read";
+pub(crate) const READ_REFUND: &str = "payments.payment_refund.read";
+/// A refund whose money has left: only then is the guest told "Refunded".
+const GONE: [&str; 2] = ["Sent", "Succeeded"];
 
 /// Who claims Payments' events here (`outbox::first_time`).
 const CONSUMER: &str = "bookings.deposits";
@@ -256,12 +259,25 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::I
             crate::booking::confirm(k, &engine, tx, &b).await?;
             true
         }
+        // Paid after its time was released: back at its time when that is still free and ahead, else the whole deposit
+        // goes back, once. The guest is told it is being returned while the refund waits (for a person in Payments,
+        // when Bookings holds no grant to approve it), and told it was refunded once Payments says the money left.
         ("Expired", true, _) if b.get("bpay_kept").is_none_or(Value::is_null) => {
             if !crate::booking::restore(k, &engine, tx, &b).await? {
                 settle_with(k, ctx, tx, &b, true).await?;
-                crate::booking::told(k, ctx, tx, &b, "Refunded").await?;
+                let settled = k.get_tx(&sys(ctx), tx, "Booking", booking, false).await?;
+                let words = if refund_gone(k, ctx, tx, &settled).await? { "Refunded" } else { "Returning" };
+                crate::booking::told(k, ctx, tx, &b, words).await?;
             }
             true
+        }
+        ("Expired", _, _) if s(&b, "last_change") == Some("Returning") => {
+            if refund_gone(k, ctx, tx, &b).await? {
+                crate::booking::told(k, ctx, tx, &b, "Refunded").await?;
+                true
+            } else {
+                false
+            }
         }
         ("Pending", false, true) => {
             crate::booking::expire(k, ctx, tx, &b).await?;
@@ -280,6 +296,12 @@ async fn follow(k: &Kernel, ctx: &Ctx, tx: &mut Tx, booking: Uuid, now: crate::I
         }
         _ => false,
     })
+}
+
+/// Whether the booking's refund (`bpay_refund`) has left, as Payments reads it back.
+async fn refund_gone(k: &Kernel, ctx: &Ctx, tx: &mut Tx, b: &Doc) -> Result<bool> {
+    let Some(refund) = id(b, "bpay_refund") else { return Ok(false) };
+    Ok(GONE.contains(&s(&read(k, ctx, tx, READ_REFUND, refund).await?, "status").unwrap_or_default()))
 }
 
 /// Payments' events about deposits: claimed once each, then the payment read and the booking followed
@@ -327,7 +349,7 @@ pub(crate) async fn upkeep(k: &Kernel, ctx: &Ctx, now: crate::Instant) -> Result
     let due: Vec<Uuid> = sqlx::query_scalar(
         "select b.id from e_booking b left join e_sales_invoice si on si.tenant_id = b.tenant_id and si.id = b.sales_invoice \
          where b.tenant_id = $1 and b.bpay_payment is not null and (b.status = 'Pending' \
-           or (b.status = 'Expired' and b.bpay_kept is null) \
+           or (b.status = 'Expired' and (b.bpay_kept is null or b.last_change = 'Returning')) \
            or (b.status in ('Expired', 'Cancelled') and si.docstatus = 1 and si.outstanding_amount = si.grand_total)) \
          order by b.created_at, b.id limit 200",
     )

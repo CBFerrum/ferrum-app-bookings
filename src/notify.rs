@@ -36,8 +36,10 @@ pub enum Guest {
     Reminder,
     /// Its deposit was not paid in time: the time was released.
     Expired,
-    /// Its deposit came after the time was released and taken: it goes back.
+    /// Its deposit came after the time was released and taken: it was refunded (the money left).
     Refunded,
+    /// The same, while the refund waits to leave (a person in Payments approves it).
+    Returning,
 }
 
 /// What the staff member is told in-app.
@@ -62,6 +64,7 @@ pub enum StaffNote {
 pub fn change_messages(status: &str, last_change: &str, first: bool) -> (Option<Guest>, Option<StaffNote>) {
     match (status, first) {
         ("Expired", _) if last_change == "Refunded" => (Some(Guest::Refunded), None),
+        ("Expired", _) if last_change == "Returning" => (Some(Guest::Returning), None),
         ("Expired", true) => (Some(Guest::Expired), None),
         ("Expired", false) => (Some(Guest::Expired), Some(StaffNote::Expired)),
         ("Cancelled", true) => (None, None),
@@ -151,6 +154,7 @@ pub(crate) fn template_for(kind: Guest, deposit_due: bool) -> &'static str {
         Guest::Reminder => "bookings.guest_reminder",
         Guest::Expired => "bookings.guest_expired",
         Guest::Refunded => "bookings.guest_refunded",
+        Guest::Returning => "bookings.guest_returning",
     }
 }
 
@@ -774,15 +778,16 @@ mod tests {
         assert_eq!(change_messages("Expired", "Expired", false), (Some(G::Expired), Some(S::Expired)));
         assert_eq!(change_messages("Expired", "Expired", true), (Some(G::Expired), None), "released before it was announced");
         assert_eq!(change_messages("Expired", "Refunded", false), (Some(G::Refunded), None));
+        assert_eq!(change_messages("Expired", "Returning", false), (Some(G::Returning), None), "being returned: not yet refunded");
         assert_eq!(change_messages("Confirmed", "Restored", false), (Some(G::Confirmed), Some(S::New)));
     }
 
     #[test]
     fn each_kind_has_its_template_and_a_deposit_changes_the_first() {
         use Guest as G;
-        let all = [G::Requested, G::Confirmed, G::Waitlisted, G::Rescheduled, G::Cancelled, G::Reminder, G::Expired, G::Refunded];
+        let all = [G::Requested, G::Confirmed, G::Waitlisted, G::Rescheduled, G::Cancelled, G::Reminder, G::Expired, G::Refunded, G::Returning];
         let keys: Vec<&str> = all.iter().map(|g| template_for(*g, false)).collect();
-        assert_eq!(keys.len(), 8);
+        assert_eq!(keys.len(), 9);
         assert!(keys.iter().all(|k| k.starts_with("bookings.guest_")));
         assert_eq!(template_for(G::Requested, true), "bookings.guest_deposit_due");
         assert!(all.iter().filter(|g| **g != G::Requested).all(|g| template_for(*g, true) == template_for(*g, false)), "only a request asks for the deposit");

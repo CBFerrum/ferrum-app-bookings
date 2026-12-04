@@ -378,7 +378,7 @@
     - {name: session_key, type: data, read_only: true, hidden: true, no_copy: true}
     - {name: notice_version, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
     - {name: notified_version, type: int, default: 0, read_only: true, hidden: true, no_copy: true}
-    - {name: last_change, type: select, options: [Booked, Confirmed, Rescheduled, Cancelled, Promoted, Expired, Restored, Refunded], read_only: true, hidden: true, no_copy: true}
+    - {name: last_change, type: select, options: [Booked, Confirmed, Rescheduled, Cancelled, Promoted, Expired, Restored, Refunded, Returning], read_only: true, hidden: true, no_copy: true}
     - {name: outside_clash, type: check, read_only: true, no_copy: true, in_filter: true, label: Clashes With the Staff Calendar,
        description: "The staff member's outside calendar became busy at this time after it was booked: reschedule it, or keep it"}
     - {name: outside_clash_since, type: datetime, read_only: true, no_copy: true, label: Clash Found}

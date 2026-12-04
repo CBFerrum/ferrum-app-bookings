@@ -12,6 +12,7 @@ uses:
   # Its payments and the account read through Payments' operations, never its tables (and never locked from here).
   - {capability: payments.payment_intent.read, version: "^0.1"}
   - {capability: payments.payment_account.read, version: "^0.1"}
+  - {capability: payments.payment_refund.read, version: "^0.1"}
 
 overlays:
   - entity: BookingService

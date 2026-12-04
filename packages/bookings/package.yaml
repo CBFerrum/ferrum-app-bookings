@@ -167,7 +167,21 @@ messages:
         email:
           subject: "Deposit refunded: {{ doc.service_name }}, {{ values.when }}"
           body: >-
-            <p>Hello {% if doc.guest_name %}{{ doc.guest_name }}{% else %}there{% endif %},</p><p>Your deposit arrived after the booking's time was released, and the time has since been booked. Your deposit is being refunded.</p><table style="border-collapse:collapse"><tr><td style="padding:2px 12px 2px 0;color:#57606a">What</td><td>{{ doc.service_name }}</td></tr><tr><td style="padding:2px 12px 2px 0;color:#57606a">When</td><td>{{ values.when }}</td></tr>{% if values.until %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Until</td><td>{{ values.until }}</td></tr>{% endif %}{% if doc.staff_name %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">With</td><td>{{ doc.staff_name }}</td></tr>{% endif %}{% if doc.seats and doc.seats > 1 %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Seats</td><td>{{ doc.seats }}</td></tr>{% endif %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Reference</td><td>{{ doc.number }}</td></tr></table>
+            <p>Hello {% if doc.guest_name %}{{ doc.guest_name }}{% else %}there{% endif %},</p><p>Your deposit arrived after the booking's time was released, and the time has since been booked. Your deposit has been refunded.</p><table style="border-collapse:collapse"><tr><td style="padding:2px 12px 2px 0;color:#57606a">What</td><td>{{ doc.service_name }}</td></tr><tr><td style="padding:2px 12px 2px 0;color:#57606a">When</td><td>{{ values.when }}</td></tr>{% if values.until %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Until</td><td>{{ values.until }}</td></tr>{% endif %}{% if doc.staff_name %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">With</td><td>{{ doc.staff_name }}</td></tr>{% endif %}{% if doc.seats and doc.seats > 1 %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Seats</td><td>{{ doc.seats }}</td></tr>{% endif %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Reference</td><td>{{ doc.number }}</td></tr></table>
+        text:
+          text: "The deposit of booking {{ doc.number }} was refunded."
+  - key: bookings.guest_returning
+    label: "To a guest: deposit being returned"
+    entity: Booking
+    category: operational
+    channels: [email, text]
+    values: [when, until, manage_link, calendar_link]
+    languages:
+      en:
+        email:
+          subject: "Deposit being returned: {{ doc.service_name }}, {{ values.when }}"
+          body: >-
+            <p>Hello {% if doc.guest_name %}{{ doc.guest_name }}{% else %}there{% endif %},</p><p>Your deposit arrived after the booking's time was released, and the time has since been booked. Your deposit is being returned.</p><table style="border-collapse:collapse"><tr><td style="padding:2px 12px 2px 0;color:#57606a">What</td><td>{{ doc.service_name }}</td></tr><tr><td style="padding:2px 12px 2px 0;color:#57606a">When</td><td>{{ values.when }}</td></tr>{% if values.until %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Until</td><td>{{ values.until }}</td></tr>{% endif %}{% if doc.staff_name %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">With</td><td>{{ doc.staff_name }}</td></tr>{% endif %}{% if doc.seats and doc.seats > 1 %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Seats</td><td>{{ doc.seats }}</td></tr>{% endif %}<tr><td style="padding:2px 12px 2px 0;color:#57606a">Reference</td><td>{{ doc.number }}</td></tr></table>
         text:
           text: "The deposit of booking {{ doc.number }} is being returned."
   - key: bookings.guest_deposit_due

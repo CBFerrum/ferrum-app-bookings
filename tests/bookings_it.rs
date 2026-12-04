@@ -4296,6 +4296,78 @@ fn deposits_read_payments_only_through_its_operations() {
 }
 
 #[test]
+fn paid_after_the_hold_for_a_taken_slot_is_refunded_once() {
+    run(paid_late_for_a_taken_slot(true));
+}
+
+#[test]
+fn paid_after_the_hold_for_a_taken_slot_without_a_grant_is_being_returned() {
+    run(paid_late_for_a_taken_slot(false));
+}
+
+/// B2: a guest's deposit arrives after the hold released the time, and another booking took it meanwhile. The whole
+/// deposit goes back once (`deposit-late-refund:{booking}`), the slot stays the other's, and the guest is told: "being
+/// returned" while the refund waits for a person in Payments (no grant), "refunded" only once Payments reads it back as
+/// gone. A second delivery of the payment's events changes nothing.
+async fn paid_late_for_a_taken_slot(grant: bool) {
+    let (t, a, account, svc, cashier) = deposit_world(if grant { "lategrant" } else { "latenogrant" }, &[], true).await;
+    if grant {
+        t.insert(
+            &a,
+            "PaymentGrant",
+            json!({"app": "bookings", "may": "Approve Its Refunds", "account": account.to_string(), "up_to": "1000", "per_day": "5000"}),
+        )
+        .await;
+    }
+    let settings = uid(&t.find_one("BookingSettings", json!({})).await);
+    t.update(&a, "BookingSettings", settings, json!({"bpay_hold_minutes": 30})).await;
+    let v = t.book(deposit_body(svc, "10:00")).await.expect("booked");
+    let late = uid(&t.find_one("Booking", json!({"number": v["booking"]["number"]})).await);
+    t.maintain(Utc::now() + Duration::minutes(31)).await;
+    assert_eq!(t.get("Booking", late).await["status"], json!("Expired"), "the hold ran out: the time goes back");
+    // Someone else books the freed time at the desk.
+    let start = t.get("Booking", late).await["start_time"].clone();
+    let other = uid(&t.insert(&a, "Booking", json!({"service": svc.to_string(), "start_time": start, "guest_name": "Walk-in"})).await);
+    assert_eq!(t.get("Booking", other).await["status"], json!("Confirmed"));
+    // Then the late money arrives.
+    let pi: Uuid = t.get("Booking", late).await["bpay_payment"].as_str().unwrap().parse().unwrap();
+    t.act(&cashier, "PaymentIntent", pi, "mark_received", json!({"amount": "300", "reference": "TRF-LATE"})).await;
+    run_jobs(&t.k).await;
+    while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+    t.maintain(Utc::now()).await;
+    let refunds = "select count(*) from e_payment_refund where tenant_id = $1 and intent = $2";
+    assert_eq!(t.scalar(refunds, Some(pi)).await, 1, "the whole deposit goes back, once");
+    let b = t.get("Booking", late).await;
+    assert_eq!(b["status"], json!("Expired"), "not restored: its time is taken");
+    assert_eq!(dec_of(&b["bpay_kept"]), "0");
+    let o = t.get("Booking", other).await;
+    assert_eq!((o["status"].clone(), o["start_time"].clone()), (json!("Confirmed"), start), "the slot stays the other's");
+    let refund = t.get("PaymentRefund", b["bpay_refund"].as_str().unwrap().parse().unwrap()).await;
+    assert_eq!(dec_of(&refund["amount"]), "300");
+    let gone = ["Sent", "Succeeded"].contains(&refund["status"].as_str().unwrap_or_default());
+    let told = t.texts("select template from message_send where tenant_id = $1 and record_id = $2 and channel = 'email' order by created_at", Some(late)).await;
+    if grant {
+        assert_ne!(refund["status"], json!("Requested"), "approved by Bookings within its grant");
+    } else {
+        assert_eq!(refund["status"], json!("Requested"), "no grant: it waits for a person in Payments");
+        assert!(!gone);
+    }
+    // Told "refunded" only when the money has left; until then "being returned".
+    assert_eq!(b["last_change"], json!(if gone { "Refunded" } else { "Returning" }));
+    assert!(told.contains(&(if gone { "bookings.guest_refunded" } else { "bookings.guest_returning" }).to_string()), "{told:?}");
+    if !gone {
+        assert!(!told.contains(&"bookings.guest_refunded".to_string()), "never told refunded while it waits: {told:?}");
+    }
+    // The events and the upkeep again (each event is claimed once; the upkeep reads the payment): nothing more.
+    while t.k.dispatch_outbox_once().await.unwrap() > 0 {}
+    t.maintain(Utc::now()).await;
+    assert_eq!(t.scalar(refunds, Some(pi)).await, 1, "still one refund");
+    let again =
+        t.texts("select template from message_send where tenant_id = $1 and record_id = $2 and channel = 'email' order by created_at", Some(late)).await;
+    assert_eq!(again.len(), told.len(), "told once");
+}
+
+#[test]
 fn a_ten_minute_hold_still_takes_a_deposit() {
     run(async {
         let (t, a, account, svc, cashier) = deposit_world("tenmin", &[], true).await;
